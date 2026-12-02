@@ -17,9 +17,13 @@ import {
   isCachingDisabled,
   missReason,
   noteCommand,
+  noticeText,
+  notifyStep,
   remainingMs,
   resolveTtl,
   RESUMED,
+  wantsBanner,
+  watchFresh,
 } from '../hooks/cache.ts'
 import type { Policy, Sample } from '../hooks/cache.ts'
 import type { Engine } from 'claude-code/testing'
@@ -155,6 +159,8 @@ function fakeEngine(
   limits: { kind: string; percentUsed: number }[] = [],
   files: Record<string, string> = {},
   clock: 'fake' | 'mock' = 'fake',
+  // runs while the request streams: a test moves its mock clock here
+  during?: () => Promise<unknown>,
 ) {
   on('fs.read', ($, e) => {
     const text = files[e.path]
@@ -189,6 +195,7 @@ function fakeEngine(
     return { value: undefined }
   })
   on('turn.step', async function* ($, e) {
+    await during?.()
     return {
       turnId: e.turnId,
       index: e.index,
@@ -630,7 +637,7 @@ describe('slash commands between requests', () => {
 describe('what survives', () => {
   test('/resume starts the meter over and keeps the clock running', { options: { status: true } }, async ($, on) => {
     const calls: Calls = { status: [], logs: [] }
-    const clock = mock.clock(on, { now: 0 })
+    const clock = mock.clock(on, { now: Date.now() })
     fakeEngine(on, {}, calls, undefined, [], {}, 'mock')
     await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true } as never)
     await step($)
@@ -781,5 +788,274 @@ describe('a resumed conversation', () => {
     const ui = await band($)
     expect(await ui.find({ type: 'Text', text: /%/ })).toBeUndefined()
     await ui.unmount()
+  })
+})
+
+describe('native notification: the rule', () => {
+  const limits = { thresholdMs: 120_000, minTokens: 20_000 }
+  const at = (left: number, over: { entry?: number; size?: number; busy?: boolean } = {}) => ({ entry: 1, left, size: 81_300, busy: false, ...over })
+  // the lefts in order, the ones the rule fired at
+  const run = (lefts: number[], over: { entry?: number; size?: number; busy?: boolean } = {}, p = limits) => {
+    let watch: ReturnType<typeof notifyStep>['watch'] | undefined
+    const fired: number[] = []
+    for (const left of lefts) {
+      const s = notifyStep(watch, at(left, over), p)
+      watch = s.watch
+      if (s.due) fired.push(left)
+    }
+    return fired
+  }
+
+  test('an entry seen above the threshold is due once, on the first tick at or under it', () => {
+    expect(run([299_000, 200_000, 121_000, 120_000, 119_000, 60_000, 1_000])).toEqual([120_000])
+  })
+  test('an entry first seen at or under the threshold (a resume, a reload) gets none', () => {
+    expect(run([119_000, 60_000, 1_000])).toEqual([])
+    expect(run([120_000, 119_000])).toEqual([])
+  })
+  test('a prompt under 20k tokens gets none', () => {
+    expect(run([299_000, 119_000, 1_000], { size: 19_999 })).toEqual([])
+  })
+  test('no time left gets none: a late tick after sleep sends nothing', () => {
+    expect(run([299_000, 0, 0])).toEqual([])
+  })
+  test('a busy tick waits, and the next idle tick with time left sends it', () => {
+    let watch = notifyStep(undefined, at(299_000), limits).watch
+    const busy = notifyStep(watch, at(110_000, { busy: true }), limits)
+    expect(busy.due).toBe(false)
+    watch = busy.watch
+    const idle = notifyStep(watch, at(90_000), limits)
+    expect(idle.due).toBe(true)
+    expect(notifyStep(idle.watch, at(80_000), limits).due).toBe(false)
+  })
+  test('a new entry starts over; a threshold at or above the lifetime never fires', () => {
+    let watch = notifyStep(undefined, at(299_000), limits).watch
+    watch = notifyStep(watch, at(100_000), limits).watch
+    watch = notifyStep(watch, at(299_000, { entry: 2 }), limits).watch
+    expect(notifyStep(watch, at(110_000, { entry: 2 }), limits).due).toBe(true)
+    expect(run([299_000, 100_000], {}, { thresholdMs: 300_000, minTokens: 20_000 })).toEqual([])
+  })
+})
+
+describe('native notification: the words and the banner', () => {
+  test('the text names the project, the time left and the prompt size', () => {
+    expect(noticeText('shop', 119_200, 81_300)).toBe('shop: prompt cache expires in 2:00. Send a message to keep 81.3k tokens warm.')
+  })
+  test('a banner carries the words only where the channel left them out', () => {
+    expect(wantsBanner({ isSent: true, channel: 'terminal_bell' })).toBe(true)
+    expect(wantsBanner({ isSent: false, reason: 'no-channel' })).toBe(true)
+    for (const channel of ['iterm2', 'iterm2_with_bell', 'kitty', 'ghostty', 'client']) expect(wantsBanner({ isSent: true, channel })).toBe(false)
+    for (const reason of ['disabled', 'no-surface', 'refused']) expect(wantsBanner({ isSent: false, reason })).toBe(false)
+  })
+})
+
+// The module end to end. The tick reads $.clock.now(), so a mock clock started at the real time moves the countdown.
+type Notice = { text: string; key?: string; title?: string }
+type Sent = { isSent: true; channel: string } | { isSent: false; reason: string }
+
+function noticeEngine(on: On, calls: Calls, sent: Sent | Error = { isSent: true, channel: 'terminal_bell' }, osascript: 'ok' | 'missing' = 'ok', files: Record<string, string> = {}, requestMs = 0) {
+  const notes: Notice[] = []
+  const runs: string[][] = []
+  const t0 = Date.now()
+  const clock = mock.clock(on, { now: t0 })
+  fakeEngine(on, {}, calls, undefined, [], files, 'mock', requestMs > 0 ? () => clock.advance(requestMs) : undefined)
+  on('session.cwd', () => ({ value: '/Users/me/work/shop' }) as never)
+  on('ui.notify', ($, e) => {
+    notes.push(e as Notice)
+    if (sent instanceof Error) throw sent
+    return { value: sent } as never
+  })
+  on('process.run', ($, e) => {
+    const argv = (e as { argv: readonly string[] }).argv
+    // a resume reads its transcript with tail first: say no, so it falls back to fs.read
+    if (argv[0] === 'tail') return { value: { exitCode: 1, stdout: '', stderr: '' } } as never
+    runs.push([...argv])
+    if (osascript === 'missing') throw new Error('spawn osascript ENOENT')
+    return { value: { exitCode: 0, stdout: '', stderr: '' } } as never
+  })
+  on('turn.start', ($, e) => ({ turnId: (e as { turnId: string }).turnId }) as never)
+  on('turn.complete', () => ({ text: '' }) as never)
+  return { clock, notes, runs, t0 }
+}
+
+// a resumed conversation whose last request was at `at`: 81.3k tokens, written for 5 minutes
+const resumedAt = (at: number) =>
+  JSON.stringify({
+    type: 'assistant',
+    isSidechain: false,
+    requestId: 'rr',
+    timestamp: new Date(at).toISOString(),
+    message: { model: 'claude-sonnet-5-5', usage: { input_tokens: 300, output_tokens: 50, cache_read_input_tokens: 80_000, cache_creation_input_tokens: 1_000, cache_creation: { ephemeral_5m_input_tokens: 1_000 } } },
+  })
+
+const START = { cwd: '/Users/me/work/shop', surface: 'terminal', isInteractive: true } as never
+const whyLines = (calls: Calls) => calls.logs.filter(l => /no native notification/.test(l))
+
+describe('native notification: the module', () => {
+  test('the clock sends one $.ui.notify at notifySeconds, naming the project, the time left and the size', { options: { notifySeconds: 120 } }, async ($, on) => {
+    const calls: Calls = { status: [], logs: [], toasts: [] }
+    const { clock, notes } = noticeEngine(on, calls)
+    await $.session.start(START)
+    await step($)
+    await clock.advance(175_000)
+    expect(notes).toEqual([])
+    await clock.advance(10_000)
+    expect(notes.length).toBe(1)
+    expect(notes[0]?.text).toMatch(/^shop: prompt cache expires in [12]:\d\d\. Send a message to keep 81\.3k tokens warm\.$/)
+    expect(notes[0]?.key).toBe('cache-expiry')
+    await clock.advance(60_000)
+    expect(notes.length).toBe(1)
+  })
+
+  test('notifySeconds moves the moment', { options: { notifySeconds: 30 } }, async ($, on) => {
+    const calls: Calls = { status: [], logs: [], toasts: [] }
+    const { clock, notes } = noticeEngine(on, calls)
+    await $.session.start(START)
+    await step($)
+    await clock.advance(265_000)
+    expect(notes).toEqual([])
+    await clock.advance(10_000)
+    expect(notes.length).toBe(1)
+  })
+
+  test('after a bell, osascript shows the words, passed as arguments and never as script source', { options: { notifySeconds: 120 } }, async ($, on) => {
+    const calls: Calls = { status: [], logs: [], toasts: [] }
+    const { clock, notes, runs } = noticeEngine(on, calls)
+    await $.session.start(START)
+    await step($)
+    await clock.advance(185_000)
+    expect(runs.length).toBe(1)
+    expect(runs[0]?.[0]).toBe('osascript')
+    expect(runs[0]?.at(-2)).toBe(notes[0]?.text)
+    expect(runs[0]?.at(-1)).toBe('cache-meter')
+    expect(runs[0]?.slice(0, -2).join(' ')).not.toContain('shop')
+  })
+
+  test('a channel that shows the words itself gets no banner', { options: { notifySeconds: 120 } }, async ($, on) => {
+    const calls: Calls = { status: [], logs: [], toasts: [] }
+    const { clock, notes, runs } = noticeEngine(on, calls, { isSent: true, channel: 'ghostty' })
+    await $.session.start(START)
+    await step($)
+    await clock.advance(185_000)
+    expect(notes.length).toBe(1)
+    expect(runs).toEqual([])
+  })
+
+  test('no notification while a main-loop turn runs; it comes once the turn ends', { options: { notifySeconds: 120 } }, async ($, on) => {
+    const calls: Calls = { status: [], logs: [], toasts: [] }
+    const { clock, notes } = noticeEngine(on, calls)
+    await $.session.start(START)
+    await step($)
+    await clock.advance(100_000)
+    await $.turn.start({ turnId: 't2', text: '' } as never)
+    await clock.advance(90_000)
+    expect(notes).toEqual([])
+    await $.turn.complete({ turnId: 't2', reason: 'completed' } as never)
+    await clock.advance(2_000)
+    expect(notes.length).toBe(1)
+  })
+
+  test('a subagent turn does not hold it back', { options: { notifySeconds: 120 } }, async ($, on) => {
+    const calls: Calls = { status: [], logs: [], toasts: [] }
+    const { clock, notes } = noticeEngine(on, calls)
+    await $.session.start(START)
+    await step($)
+    await $.turn.start({ turnId: 'a1', text: '', agentId: 'agent-1' } as never)
+    await clock.advance(185_000)
+    expect(notes.length).toBe(1)
+  })
+
+  test('notify: false sends nothing; the toasts stay as they are', { options: { notify: false, notifySeconds: 120 } }, async ($, on) => {
+    const calls: Calls = { status: [], logs: [], toasts: [] }
+    const { clock, notes, runs } = noticeEngine(on, calls)
+    await $.session.start(START)
+    await step($)
+    await clock.advance(250_000)
+    expect(notes).toEqual([])
+    expect(runs).toEqual([])
+    expect(calls.toasts?.some(t => /cache expires in/.test(t))).toBe(true)
+  })
+
+  test('no channel and no osascript: one line says why, once', { options: { notifySeconds: 120 } }, async ($, on) => {
+    const calls: Calls = { status: [], logs: [], toasts: [] }
+    const files: Record<string, string> = {}
+    const { clock, notes, t0 } = noticeEngine(on, calls, { isSent: false, reason: 'no-channel' }, 'missing', files)
+    await $.session.start(START)
+    await step($)
+    await clock.advance(185_000)
+    expect(notes.length).toBe(1)
+    // another conversation, resumed: its last request was at the mock clock's now, and its cache lapses too
+    files['/t/s2.jsonl'] = resumedAt(t0 + 185_000)
+    await $.classic.SessionStart({ session_id: 's2', transcript_path: '/t/s2.jsonl', cwd: '/repo', source: 'resume' } as never)
+    await clock.advance(185_000)
+    expect(notes.length).toBe(2)
+    expect(whyLines(calls).length).toBe(1)
+  })
+
+  test('notifications turned off by the person: no banner and no line', { options: { notifySeconds: 120 } }, async ($, on) => {
+    const calls: Calls = { status: [], logs: [], toasts: [] }
+    const { clock, runs } = noticeEngine(on, calls, { isSent: false, reason: 'disabled' })
+    await $.session.start(START)
+    await step($)
+    await clock.advance(185_000)
+    expect(runs).toEqual([])
+    expect(whyLines(calls)).toEqual([])
+  })
+
+  test('a notify that throws leaves the meter and the toasts working', { options: { notifySeconds: 120 } }, async ($, on) => {
+    const calls: Calls = { status: [], logs: [], toasts: [] }
+    const { clock, notes } = noticeEngine(on, calls, new Error('a hook denied it'))
+    await $.session.start(START)
+    await step($)
+    await clock.advance(250_000)
+    expect(notes.length).toBe(1)
+    expect(calls.logs.some(l => /notice failed/.test(l))).toBe(true)
+    expect(calls.toasts?.some(t => /cache expires in/.test(t))).toBe(true)
+  })
+})
+
+describe('native notification: a reply longer than the lifetime less notifySeconds', () => {
+  test('a request this process saw is armed at once; one under 20k or with a threshold at or above the lifetime is not', () => {
+    const p = { thresholdMs: 120_000, minTokens: 20_000, lifetimeMs: 300_000 }
+    expect(watchFresh(1, 81_300, p)).toEqual({ entry: 1, state: 'armed' })
+    expect(watchFresh(1, 19_999, p).state).toBe('small')
+    expect(watchFresh(1, 81_300, { ...p, thresholdMs: 300_000 }).state).toBe('late')
+    // armed under the threshold already: the first idle tick sends it
+    expect(notifyStep(watchFresh(1, 81_300, p), { entry: 1, left: 100_000, size: 81_300, busy: false }, p).due).toBe(true)
+  })
+
+  test('a reply that took 200 s of a 5-minute cache still gets its notification after it ends', { options: { notifySeconds: 120 } }, async ($, on) => {
+    const calls: Calls = { status: [], logs: [], toasts: [] }
+    // the request streams for 200 s: the countdown runs from its start, the sample lands at its end
+    const { clock, notes } = noticeEngine(on, calls, undefined, 'ok', {}, 200_000)
+    await $.session.start(START)
+    await step($)
+    await clock.advance(2_000)
+    expect(notes.length).toBe(1)
+    expect(notes[0]?.text).toMatch(/expires in 1:\d\d/)
+  })
+})
+
+describe('native notification: the default moment', () => {
+  test('by default it comes 5 minutes before a 1-hour cache lapses', { options: { ttl: '1h' } }, async ($, on) => {
+    const calls: Calls = { status: [], logs: [], toasts: [] }
+    const { clock, notes } = noticeEngine(on, calls)
+    await $.session.start(START)
+    await step($)
+    await clock.advance(3_290_000)
+    expect(notes).toEqual([])
+    await clock.advance(20_000)
+    expect(notes.length).toBe(1)
+    expect(notes[0]?.text).toMatch(/expires in (5:00|4:\d\d)\./)
+  })
+
+  test('by default a 5-minute cache gets none: 5 minutes is its whole lifetime, so it would fire after every reply', async ($, on) => {
+    const calls: Calls = { status: [], logs: [], toasts: [] }
+    const { clock, notes } = noticeEngine(on, calls)
+    await $.session.start(START)
+    await step($)
+    await clock.advance(310_000)
+    expect(notes).toEqual([])
+    expect(calls.toasts?.some(t => /cache expires in/.test(t))).toBe(true)
   })
 })

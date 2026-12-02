@@ -15,6 +15,10 @@ A prompt-cache meter for Claude Code. Every main-loop request reports how many p
 - **Advice**: on an expired cache with a large prompt, suggests `/compact` or `/clear` before you pay to write the whole prefix again
 - **Idle compaction** (Claude Code 2.1.290+): counts down to the moment Claude Code compacts a large idle conversation by itself, and says when it did
 - **Toasts** as the cache lapses (prompts of 20k tokens or more)
+- **One native notification** per cache entry, when the countdown reaches `notifySeconds` and Claude is waiting for you at the prompt (prompts of 20k tokens or more). It goes through your own notification setting (`preferredNotifChannel` in `/config`, then any `Notification` hook matching `plugin_notification`):
+  - iTerm2, kitty and Ghostty show its words
+  - a terminal bell (`terminal_bell`) carries no words, so on macOS cache-meter also shows them as a banner with `osascript`. The banner comes from Script Editor: allow it in System Settings › Notifications, or macOS drops it silently
+  - in Orca, the bell marks the tab; with Orca's terminal-bell notifications turned on, Orca also raises its own notification while it is in the background
 
 Local slash commands like `/effort` or `/context` never reset the meter; `/clear` starts a new one. A resumed conversation (`claude --resume`, `/resume`) is read back from its transcript, so the band shows right away and the countdown goes on from the last request, with the TTL that request was written with.
 
@@ -30,11 +34,13 @@ Set in `/config`.
 | `band`            | `true`   | Show the band above the prompt                                                |
 | `status`          | `false`  | Also pin hit rate and countdown under the prompt                              |
 | `toast`           | `true`   | Toasts near expiry                                                            |
+| `notify`          | `true`   | One native notification near expiry                                           |
+| `notifySeconds`   | `300`    | Seconds left at which the native notification fires; none when it reaches the whole lifetime (a 5-minute cache by default) |
 | `idleCompact`     | `true`   | Idle-compaction countdown and notice                                          |
 
 ## Requirements
 
-Claude Code 2.1.287+ (checked against 2.1.304).
+Claude Code 2.1.295+ (checked against 2.1.332).
 
 ## Install
 

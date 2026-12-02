@@ -23,7 +23,7 @@
  *     request's time and usage, and the lifetime its write asked for, so the
  *     countdown goes on from where the conversation left it
  *   - `$.clock.every(1000)` redraws the countdown, and only while its text
- *     changes: an idle, expired session costs nothing
+ *     changes: an idle, expired session costs one clock read a second
  *   - a row above the prompt (the AbovePrompt component): the hit rate, the
  *     prompt as read + wrote (+ new, from 10 uncached tokens on), the
  *     countdown and advice. An optional status line entry repeats the hit
@@ -33,6 +33,12 @@
  *     counts down to that moment as well as to the expiry, and
  *     `session.compact` (trigger "idle") says when it happened (see idlePolicy
  *     in ./cache.ts for the conditions)
+ *   - one native notification per cache entry (`$.ui.notify`, the person's own
+ *     preferredNotifChannel and Notification hooks) when the countdown reaches
+ *     notifySeconds while Claude waits at the prompt (`turn.start` /
+ *     `turn.complete` say when it works; see notifyStep in ./cache.ts). A bell
+ *     carries no words, so on macOS `osascript` shows them as a banner. The
+ *     plugin writes no OSC 7501: Claude Code owns that stream
  *
  * The lifetime is counted from the start of the request that last wrote or read
  * the cache, as Anthropic documents it. Which lifetime Claude Code asked for
@@ -43,7 +49,7 @@
  * so the mod also watches the gaps between requests (a hit after more than 5
  * minutes proves 1 hour; see observeTtl). `ttl: "5m" | "1h"` pins it.
  *
- * Needs Claude Code >= 2.1.287.
+ * Needs Claude Code >= 2.1.295 ($.ui.notify).
  *
  * Options (pluginConfigs["cache-meter@skills-dir"].options):
  *   ttl: "auto" | "5m" | "1h"   cache lifetime (default auto)
@@ -52,6 +58,8 @@
  *   band: boolean               row above the prompt (default true)
  *   status: boolean             entry under the prompt (default false)
  *   toast: boolean              toasts near expiry: at warnSeconds, then 10, 3, 2 and 1 s (default true)
+ *   notify: boolean             one native notification near expiry (default true)
+ *   notifySeconds: number       countdown threshold for the native notification (default 300; none on a 5-minute cache)
  *   idleCompact: boolean        idle compaction countdown and notice (default true)
  */
 import type { EngineInterface, Register } from 'claude-code'
@@ -73,11 +81,16 @@ import {
   observeTtl,
   lifeColor,
   nextToastMark,
+  noticeText,
+  notifyStep,
   positive,
   promptTokens,
   remainingMs,
+  ttlMs,
+  wantsBanner,
+  watchFresh,
 } from './cache.ts'
-import type { Account, Advice, CacheEnv, IdleCompact, Sample, Ttl } from './cache.ts'
+import type { Account, Advice, CacheEnv, IdleCompact, Sample, Ttl, Watch } from './cache.ts'
 import { noteCommand } from './cache.ts'
 import type { Snapshot } from '../types'
 
@@ -110,6 +123,16 @@ let pending: string[] = []
 let seededFor: string | undefined
 // what one read of the transcript copies at most: the last requests are at its end
 const TAIL_BYTES = 4_000_000
+// the native notification: the entry the clock watches, whether a main-loop turn runs,
+// the project its words name, and whether the person was told it has no way out
+let watch: Watch | undefined
+let busy = false
+let place = 'Claude Code'
+let saidWhy = false
+const NOTICE_KEY = 'cache-expiry'
+const BANNER_TITLE = 'cache-meter'
+// osascript takes the words as argv, never as AppleScript source
+const BANNER = ['osascript', '-e', 'on run argv', '-e', 'display notification (item 1 of argv) with title (item 2 of argv)', '-e', 'end run']
 
 const SNAPSHOT = { plugin: 'cache-meter', key: 'snapshot' } as const
 
@@ -126,6 +149,29 @@ async function readTail($: EngineInterface, path: string): Promise<string | unde
   return $.fs.read(path).catch(() => undefined)
 }
 
+// One native notification through the person's own channel; the toasts stay either way.
+// A bell or no channel leaves the words out, so on macOS a banner carries them.
+async function sendNotice($: EngineInterface, text: string) {
+  let sent: Awaited<ReturnType<EngineInterface['ui']['notify']>>
+  try {
+    sent = await $.ui.notify(text, { key: NOTICE_KEY })
+  } catch (err) {
+    // a hook's deny, a failed write, or a Claude Code before 2.1.295
+    $.ui.log(`cache-meter: notice failed: ${String(err)}`, { to: 'debug' })
+    return
+  }
+  $.ui.log(`cache-meter: notice ${sent.isSent ? `sent by ${sent.channel}` : `not sent (${sent.reason})`}`, { to: 'debug' })
+  if (!wantsBanner(sent)) return
+  // exit 0 is no proof it showed: macOS drops it while Script Editor may not post notifications
+  const shown = await $.process.run([...BANNER, text, BANNER_TITLE]).then(
+    r => r.exitCode === 0,
+    () => false,
+  )
+  if (shown || sent.isSent || saidWhy) return
+  saidWhy = true
+  $.ui.log('cache-meter: no native notification here (no channel, no osascript). Set preferredNotifChannel in /config')
+}
+
 // a new conversation (/clear, /resume): its cache is a new one
 function forget() {
   samples = []
@@ -134,6 +180,8 @@ function forget() {
   toastedFor = 0
   compacted = undefined
   observed = undefined
+  watch = undefined
+  busy = false
 }
 
 type Policy = { warnMs: number; compactAtTokens: number }
@@ -233,6 +281,8 @@ export const register: Register = (on, options) => {
   const showBand = options.band !== false
   const showStatus = options.status === true
   const wantToast = options.toast !== false
+  const wantNotify = options.notify !== false
+  const notifyMs = positive(options.notifySeconds, 300) * 1000
   const showIdle = options.idleCompact !== false
 
   on('session.start', async ($, e, next) => {
@@ -257,6 +307,8 @@ export const register: Register = (on, options) => {
     }
     pinned = options.ttl === '5m' || options.ttl === '1h'
     observed = pinned ? undefined : (kept?.observed ?? undefined)
+    const cwd = await $.session.cwd().catch(() => undefined)
+    place = cwd?.split(/[\\/]/).filter(Boolean).at(-1) ?? 'Claude Code'
     const settings = await readSettings($)
     setting = settings.promptCacheTtl
     const global = await readGlobalConfig($)
@@ -279,8 +331,9 @@ export const register: Register = (on, options) => {
     $.ui.log(`cache-meter: idle compaction ${idle.on ? 'on' : 'off'}, ${idle.why}${idle.known ? '' : ' (rollout flag not found)'}`, { to: 'debug' })
 
     timer?.cancel()
-    timer = $.clock.every(1000, () => {
-      const now = Date.now()
+    timer = $.clock.every(1000, async () => {
+      // the wall clock, read through the engine so a test's mock clock moves it
+      const now = await $.clock.now().catch(() => Date.now())
       const { last, advice, left, idleAt } = current(policy, now)
       const key = `${advice.kind}|${advice.text}|${left > 0 ? fmtClock(left) : ''}|${showIdle && idleAt ? idleClock(idleAt, now) : ''}`
       if (key !== lastKey) {
@@ -302,8 +355,24 @@ export const register: Register = (on, options) => {
           $.ui.toast(`cache expires in ${secs >= 60 ? fmtClock(left) : `${secs}s`}: ${tail}`)
         }
       }
+      if (wantNotify && last) {
+        const step = notifyStep(watch, { entry: last.startedAt, left, size: promptTokens(last), busy }, { thresholdMs: notifyMs, minTokens: TOAST_MIN_TOKENS })
+        watch = step.watch
+        if (step.due) void sendNotice($, noticeText(place, left, promptTokens(last)))
+      }
     })
     return r
+  })
+
+  // a main-loop turn runs: "send a message" could not be acted on, so the notification waits
+  on('turn.start', async ($, e, next) => {
+    if (!e.agentId) busy = true
+    return next(e)
+  })
+
+  on('turn.complete', async ($, e, next) => {
+    if (!e.agentId) busy = false
+    return next(e)
   })
 
   on('session.end', async ($, e, next) => {
@@ -381,7 +450,7 @@ export const register: Register = (on, options) => {
     const startedAt = Date.now()
     const r = yield* next(e)
     if (r.usage) {
-      samples.push({
+      const sample: Sample = {
         turnId: e.turnId,
         index: e.index,
         model: r.usage.model || e.model,
@@ -392,7 +461,8 @@ export const register: Register = (on, options) => {
         output: r.usage.output_tokens,
         ...(e.effort !== undefined && { effort: e.effort }),
         ...(pending.length > 0 && { after: pending }),
-      })
+      }
+      samples.push(sample)
       pending = []
       if (samples.length > KEEP) samples = samples.slice(-KEEP)
       if (!pinned) {
@@ -413,6 +483,8 @@ export const register: Register = (on, options) => {
           $.ui.log(`cache-meter: cache lifetime is ${ttl} (${ttlSource})`, { to: 'debug' })
         }
       }
+      // seen here from its start: armed now, so a reply longer than the lifetime less notifySeconds still gets its notice
+      watch = watchFresh(sample.startedAt, promptTokens(sample), { thresholdMs: notifyMs, minTokens: TOAST_MIN_TOKENS, lifetimeMs: ttlMs(ttl) })
       lastKey = ''
       save($)
       if (showStatus) $.ui.status(shortLine(policy, Date.now()))

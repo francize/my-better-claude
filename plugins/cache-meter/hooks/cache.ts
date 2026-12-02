@@ -247,6 +247,64 @@ export function nextToastMark(secsLeft: number, warnSecs: number, level: number)
   return due.length ? Math.min(...due) : undefined
 }
 
+/** Where the clock stands with one cache entry, for its one native notification. */
+export type Watch = {
+  /** the entry: its request's startedAt */
+  entry: number
+  state: 'armed' | 'sent' | 'late' | 'small'
+}
+
+/** One clock tick, as notifyStep reads it. */
+export type Moment = {
+  entry: number
+  /** ms to expiry, 0 once it lapsed */
+  left: number
+  /** the prompt's tokens */
+  size: number
+  /** a main-loop turn runs: a "send a message" now could not be acted on */
+  busy: boolean
+}
+
+/**
+ * The one native notification of a cache entry. It is due on the first idle
+ * tick at or under `thresholdMs` with time left, if the clock saw the entry
+ * above the threshold first. An entry first seen at or under it (a resume, a
+ * reload, a threshold at or above the lifetime) or under `minTokens` gets none.
+ */
+export function notifyStep(w: Watch | undefined, m: Moment, p: { thresholdMs: number; minTokens: number }): { watch: Watch; due: boolean } {
+  if (w?.entry !== m.entry) {
+    const state = m.size < p.minTokens ? 'small' : m.left > p.thresholdMs ? 'armed' : 'late'
+    return { watch: { entry: m.entry, state }, due: false }
+  }
+  if (w.state !== 'armed' || m.left > p.thresholdMs || m.left <= 0 || m.busy) return { watch: w, due: false }
+  return { watch: { entry: m.entry, state: 'sent' }, due: true }
+}
+
+/**
+ * The watch for a request this process saw (turn.step): armed at once, so a
+ * reply that streams past the threshold still gets its notification on the
+ * first idle tick. A small prompt gets none, and so does a threshold at or
+ * above the lifetime, which would fire after every reply.
+ */
+export function watchFresh(entry: number, size: number, p: { thresholdMs: number; minTokens: number; lifetimeMs: number }): Watch {
+  const state = size < p.minTokens ? 'small' : p.thresholdMs >= p.lifetimeMs ? 'late' : 'armed'
+  return { entry, state }
+}
+
+/** The notification's words: the project first, as several sessions can run at once. */
+export function noticeText(place: string, leftMs: number, tokens: number): string {
+  return `${place}: prompt cache expires in ${fmtClock(leftMs)}. Send a message to keep ${fmtTokens(tokens)} tokens warm.`
+}
+
+/**
+ * Whether the channel left the words out, so a macOS banner carries them: a
+ * bell (terminal_bell), or no channel at all. A channel that shows text, a
+ * remote client, or notifications the person turned off get none.
+ */
+export function wantsBanner(sent: { isSent: boolean; channel?: string; reason?: string }): boolean {
+  return sent.isSent ? sent.channel === 'terminal_bell' : sent.reason === 'no-channel'
+}
+
 export type LifeColor = 'green' | 'yellow' | 'red'
 
 /** Countdown colour: green while there is plenty, yellow below 40% of the lifetime, red from the warning threshold down. */

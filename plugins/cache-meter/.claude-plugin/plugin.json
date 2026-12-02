@@ -1,6 +1,6 @@
 {
   "name": "cache-meter",
-  "version": "0.0.1",
+  "version": "0.0.2",
   "description": "Prompt-cache meter above the prompt: the hit rate and the prompt as read + wrote + new, a live countdown to expiry, named misses, and when to /compact or /clear. Slash commands like /effort never reset it.",
   "author": {
     "name": "francize",
@@ -57,6 +57,18 @@
       "title": "Toast near expiry",
       "description": "Toasts as the cache lapses: at the warning threshold, then at 10, 3, 2 and 1 seconds, once per cache entry each (only for prompts of 20k tokens or more)",
       "default": true
+    },
+    "notify": {
+      "type": "boolean",
+      "title": "Native notification near expiry",
+      "description": "One notification per cache entry through your own notification setting (preferredNotifChannel, Notification hooks) when the countdown reaches notifySeconds and Claude waits for you, for prompts of 20k tokens or more. A terminal bell carries no words, so on macOS a banner shows them. Needs Claude Code 2.1.295+",
+      "default": true
+    },
+    "notifySeconds": {
+      "type": "number",
+      "title": "Notify before expiry (s)",
+      "description": "Seconds left on the countdown at which the native notification fires. At or above the cache lifetime it never fires (the default 300 skips 5-minute caches)",
+      "default": 300
     },
     "idleCompact": {
       "type": "boolean",
