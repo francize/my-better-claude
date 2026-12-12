@@ -6,7 +6,7 @@ Use the local `codex` CLI from inside Claude Code — as a reviewer, or as an im
 
 ### `codex-consult` — get a second opinion
 
-Triggers on "和 codex 讨论", "问问 codex", "second opinion", "让 gpt-6-astra 评审", and proactively when a design has more than one viable approach or a bug has survived two fix attempts.
+Triggers on "和 codex 讨论", "问问 codex", "second opinion", "让 gpt-6.3-astra 评审", and proactively when a design has more than one viable approach or a bug has survived two fix attempts.
 
 The value of a second model is its independence, so the skill is built around two facts:
 
@@ -34,7 +34,7 @@ codex-chat.sh reply [options] <thread-id> <brief-file>
   --sandbox MODE   read-only | workspace-write | danger-full-access  (default: read-only)
   --network        allow network under workspace-write
   --effort LEVEL   low | medium | high | xhigh                       (default: xhigh)
-  --model NAME                                                       (default: gpt-6-astra)
+  --model NAME                                                       (default: gpt-6.3-astra)
   --cwd DIR        repo root Codex works in
   --log FILE       raw JSONL log path
 ```

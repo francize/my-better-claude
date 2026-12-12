@@ -1,6 +1,6 @@
 ---
 name: codex-consult
-description: Get an independent second opinion from the local Codex CLI (gpt-6-astra) on a design, plan, technology choice, or a stubborn bug hypothesis — adversarial review by a second model that reads the same repo, debated over a few rounds until the positions converge. Use this whenever the user asks for it — "和 codex 讨论", "问问 codex", "让 gpt-6-astra 看看", "codex 评审一下", "第二意见", "second opinion", "帮我挑挑这个方案的毛病", "这方案行不行" — and proactively when a design has ≥2 viable approaches, when a plan is about to be committed to, when a refactor touches a cross-repo contract, or when the same bug has survived two fix attempts. An independent model reading the same code catches the assumptions you cannot see in yourself. Codex stays in a read-only sandbox here and never edits; if the user wants Codex to actually implement something, use codex-delegate instead.
+description: Get an independent second opinion from the local Codex CLI (gpt-6.3-astra) on a design, plan, technology choice, or a stubborn bug hypothesis — adversarial review by a second model that reads the same repo, debated over a few rounds until the positions converge. Use this whenever the user asks for it — "和 codex 讨论", "问问 codex", "让 gpt-6.3-astra 看看", "codex 评审一下", "第二意见", "second opinion", "帮我挑挑这个方案的毛病", "这方案行不行" — and proactively when a design has ≥2 viable approaches, when a plan is about to be committed to, when a refactor touches a cross-repo contract, or when the same bug has survived two fix attempts. An independent model reading the same code catches the assumptions you cannot see in yourself. Codex stays in a read-only sandbox here and never edits; if the user wants Codex to actually implement something, use codex-delegate instead.
 ---
 
 # Consulting Codex
@@ -38,7 +38,7 @@ Two facts drive every rule below:
   --cwd /path/to/repo <thread_id> /tmp/.../round2.md
 ```
 
-Defaults: `--sandbox read-only --effort xhigh --model gpt-6-astra`. Briefs are files; the script feeds them to Codex on stdin, so they can be any length and need no shell quoting. At xhigh reasoning a real design question runs for minutes — set the Bash timeout to 600000 or more.
+Defaults: `--sandbox read-only --effort xhigh --model gpt-6.3-astra`. Briefs are files; the script feeds them to Codex on stdin, so they can be any length and need no shell quoting. At xhigh reasoning a real design question runs for minutes — set the Bash timeout to 600000 or more.
 
 **Brief template:**
 

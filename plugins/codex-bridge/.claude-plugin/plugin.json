@@ -1,6 +1,6 @@
 {
   "name": "codex-bridge",
-  "version": "0.0.1",
+  "version": "0.0.2",
   "description": "Work with the local Codex CLI from Claude Code: codex-consult for adversarial design review in a read-only sandbox, codex-delegate for sandboxed implementation that keeps .git read-only.",
   "author": {
     "name": "francize",

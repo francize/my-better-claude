@@ -13,7 +13,7 @@
       "name": "codex-bridge",
       "source": "./plugins/codex-bridge",
       "description": "Work with the local Codex CLI from Claude Code: codex-consult for adversarial design review in a read-only sandbox, codex-delegate for sandboxed implementation that keeps .git read-only.",
-      "version": "0.0.1",
+      "version": "0.0.2",
       "author": {
         "name": "francize",
         "url": "https://github.com/francize"

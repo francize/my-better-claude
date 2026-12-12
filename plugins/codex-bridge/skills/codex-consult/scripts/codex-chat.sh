@@ -14,7 +14,7 @@ set -uo pipefail
 MODE=""
 SANDBOX="read-only"
 EFFORT="xhigh"
-MODEL="gpt-6-astra"
+MODEL="gpt-6.3-astra"
 WORKDIR="$PWD"
 LOG=""
 THREAD=""
@@ -35,7 +35,7 @@ Options:
   --sandbox MODE   read-only | workspace-write | danger-full-access  (default: read-only)
   --network        allow network under workspace-write (off by default there)
   --effort LEVEL   low | medium | high | xhigh                       (default: xhigh)
-  --model NAME     model to run                                      (default: gpt-6-astra)
+  --model NAME     model to run                                      (default: gpt-6.3-astra)
   --cwd DIR        repo root Codex works in                          (default: $PWD)
   --log FILE       raw JSONL log path                                (default: temp file)
 
