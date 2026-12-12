@@ -39,6 +39,15 @@
  *     `turn.complete` say when it works; see notifyStep in ./cache.ts). A bell
  *     carries no words, so on macOS `osascript` shows them as a banner. The
  *     plugin writes no OSC 7501: Claude Code owns that stream
+ *   - keep-alive: while the conversation waits on work that will send its next
+ *     request (between turns, a background subagent or workflow, from
+ *     `classic.Stop`'s background_tasks; after the first turn, a main-loop tool
+ *     call still running that waits on nobody, from `tool.call` and
+ *     `session.state`), the clock re-reads the cache shortly before it lapses
+ *     with `$.model.complete({ from: {}, maxTokens: 1 })`, the main thread as
+ *     its last turn left it with one token out, so the next request reads the
+ *     conversation instead of writing it again (see keepAliveStep and
+ *     judgePing in ./cache.ts)
  *
  * The lifetime is counted from the start of the request that last wrote or read
  * the cache, as Anthropic documents it. Which lifetime Claude Code asked for
@@ -49,7 +58,8 @@
  * so the mod also watches the gaps between requests (a hit after more than 5
  * minutes proves 1 hour; see observeTtl). `ttl: "5m" | "1h"` pins it.
  *
- * Needs Claude Code >= 2.1.295 ($.ui.notify).
+ * Needs Claude Code >= 2.1.295 ($.ui.notify); the keep-alive needs `$.model.complete`
+ * with `from`, checked on 2.1.346, and stays off for the session where it is refused.
  *
  * Options (pluginConfigs["cache-meter@skills-dir"].options):
  *   ttl: "auto" | "5m" | "1h"   cache lifetime (default auto)
@@ -61,10 +71,20 @@
  *   notify: boolean             one native notification near expiry (default true)
  *   notifySeconds: number       countdown threshold for the native notification (default 300; none on a 5-minute cache)
  *   idleCompact: boolean        idle compaction countdown and notice (default true)
+ *   keepalive: boolean          keep the cache warm while the conversation waits on its own work (default true)
+ *   keepaliveMaxPings: number   the most pings for one request (default 6, 1 to 50)
  */
-import type { EngineInterface, Register } from 'claude-code'
+import type { EngineInterface, Register, TurnStepResult } from 'claude-code'
 import {
   advise,
+  anchorOf,
+  judgePing,
+  keepAliveStep,
+  keepaliveLead,
+  keepaliveNote,
+  keptFor,
+  transient,
+  waitsOn,
   COUNTDOWN_MARKS,
   fit,
   fmtClock,
@@ -90,7 +110,7 @@ import {
   wantsBanner,
   watchFresh,
 } from './cache.ts'
-import type { Account, Advice, CacheEnv, IdleCompact, Sample, Ttl, Watch } from './cache.ts'
+import type { Account, Advice, CacheEnv, IdleCompact, KeepAlive, KeepStep, Sample, Ttl, Watch } from './cache.ts'
 import { noteCommand } from './cache.ts'
 import type { Snapshot } from '../types'
 
@@ -133,12 +153,34 @@ const NOTICE_KEY = 'cache-expiry'
 const BANNER_TITLE = 'cache-meter'
 // osascript takes the words as argv, never as AppleScript source
 const BANNER = ['osascript', '-e', 'on run argv', '-e', 'display notification (item 1 of argv) with title (item 2 of argv)', '-e', 'end run']
+// the keep-alive: its options, the pings for the last request, and what the conversation waits on
+let keepOn = true
+let maxPings = 6
+// refused before it went (a Claude Code without `from`): not tried again in this process
+let keepOff = false
+let kept: KeepAlive | undefined
+// background subagents and workflows the last main turn left running (classic.Stop)
+let waitingOn = 0
+// main-loop tool calls running, and main-loop requests out, now
+let toolsOut = 0
+let requestsOut = 0
+// the session waits on the person (a question, a permission prompt): whether they come back is anyone's guess
+let personWaits = false
+let pinging = false
+// main-loop requests started: a ping that one overtook is not counted
+let epoch = 0
+// the main turn running now: a ping during it reads the conversation as the turn before it left it
+let turnNow: string | undefined
+// what a ping sends after the transcript; the model reads it and writes one token
+const KEEPALIVE_PROMPT = 'cache keep-alive: nothing to answer'
+// a ping that takes longer counts as failed and is tried again
+const PING_TIMEOUT_MS = 60_000
 
 const SNAPSHOT = { plugin: 'cache-meter', key: 'snapshot' } as const
 
 // what a reload of the module would otherwise lose; best effort, the meter works without it
 function save($: EngineInterface) {
-  const value: Snapshot = { samples, observed: observed ?? null, compacted: compacted ?? null, pending }
+  const value: Snapshot = { samples, observed: observed ?? null, compacted: compacted ?? null, pending, kept: kept ?? null, waiting: waitingOn }
   return $.state.set(SNAPSHOT, value).catch(() => undefined)
 }
 
@@ -182,6 +224,72 @@ function forget() {
   observed = undefined
   watch = undefined
   busy = false
+  kept = undefined
+  waitingOn = 0
+  pinging = false
+  epoch++
+}
+
+// The keep-alive's step on this tick (keepAliveStep in ./cache.ts); none while it is off.
+function keepStep(now: number): KeepStep {
+  if (!keepOn || keepOff) return { act: 'none' }
+  const last = samples[samples.length - 1]
+  const off = !last || isCachingDisabled(last.model, env) || (compacted !== undefined && compacted.at > last.startedAt)
+  // the next request is sure to come: a main-loop tool call runs in a running turn and waits on no person,
+  // or the turn ended with background agents running. A ping during a turn re-reads the conversation as its
+  // last ended turn left it (a resumed one's too): before one has ended there is none to re-read
+  const ended = samples.some(s => s.turnId !== turnNow)
+  const waiting = requestsOut === 0 && ((busy && toolsOut > 0 && !personWaits && ended) || (!busy && waitingOn > 0))
+  return keepAliveStep({ last, kept, ttl, now, waiting, pinging, off }, { maxPings, minTokens: TOAST_MIN_TOKENS, leadMs: keepaliveLead(ttl, idle) })
+}
+
+// One ping: the main thread's last request again, one token out. A refusal turns the keep-alive off for the
+// session; a failure worth trying again waits a third of the lead; a ping a real request overtook is not counted.
+async function sendPing($: EngineInterface, last: Sample) {
+  pinging = true
+  const was = epoch
+  const at = await $.clock.now().catch(() => Date.now())
+  const base: KeepAlive = keptFor(last, kept) ?? { of: last.startedAt, at: last.startedAt, n: 0 }
+  let r: Awaited<ReturnType<EngineInterface['model']['complete']>>
+  try {
+    r = await $.model.complete({ from: {}, prompt: KEEPALIVE_PROMPT, maxTokens: 1, timeoutMs: PING_TIMEOUT_MS })
+  } catch (err) {
+    pinging = false
+    keepOff = true
+    lastKey = ''
+    $.ui.log(`cache-meter: keep-alive off for this session: ${String(err)}`, { to: 'debug' })
+    return
+  }
+  pinging = false
+  lastKey = ''
+  if (epoch !== was || samples[samples.length - 1]?.startedAt !== last.startedAt) return
+  const n = base.n + 1
+  const ms = (await $.clock.now().catch(() => Date.now())) - at
+  if (r.isAnswered || r.reason === 'empty-reply') {
+    const u = { read: r.usage.cache_read_input_tokens, write: r.usage.cache_creation_input_tokens, fresh: r.usage.input_tokens }
+    const v = judgePing(u.read, last)
+    kept = { of: base.of, at, n, ...(v.stop !== undefined && { stopped: v.stop }) }
+    $.ui.log(`cache-meter: keep-alive ping ${n}: ${v.kept ? 'kept' : 'lost'}, read ${fmtTokens(u.read)} + wrote ${fmtTokens(u.write)} + new ${fmtTokens(u.fresh)} in ${(ms / 1000).toFixed(1)}s`, { to: 'debug' })
+    if (v.stop !== undefined) $.ui.log(`cache-meter: keep-alive stopped: ${v.stop}`)
+  } else if (r.reason === 'api-error' && !transient(r.status)) {
+    kept = { ...base, n, stopped: `the API refused a ping (status ${r.status})` }
+    $.ui.log(`cache-meter: keep-alive stopped: ${kept.stopped}`)
+  } else {
+    kept = { ...base, n, retryAt: at + keepaliveLead(ttl, idle) / 3 }
+    const why = r.reason === 'api-error' ? `status ${r.status ?? 'none'}` : r.reason
+    $.ui.log(`cache-meter: keep-alive ping ${n} failed (${why}), trying again`, { to: 'debug' })
+  }
+  await save($)
+}
+
+// The pings stop for this request; a lapse before any ping is no news (the wait began too late).
+function stopKeep($: EngineInterface, last: Sample, why: string) {
+  const base: KeepAlive = keptFor(last, kept) ?? { of: last.startedAt, at: last.startedAt, n: 0 }
+  kept = { ...base, stopped: why }
+  lastKey = ''
+  if (base.n > 0) $.ui.log(`cache-meter: keep-alive stopped: ${why}`)
+  else $.ui.log(`cache-meter: keep-alive stopped: ${why}`, { to: 'debug' })
+  save($)
 }
 
 type Policy = { warnMs: number; compactAtTokens: number }
@@ -195,12 +303,14 @@ function current(policy: Policy, now: number) {
     const sizes = compacted.before && compacted.after ? ` (${fmtTokens(compacted.before)} → ${fmtTokens(compacted.after)})` : ''
     const how = compacted.trigger === 'idle' ? 'compacted while idle' : 'compacted'
     const advice: Advice = { kind: 'cold', text: `${how}${sizes}: the next message starts from the summary` }
-    return { last, advice, left: 0, idleAt: undefined }
+    return { last, advice, left: 0, idleAt: undefined, kept: undefined }
   }
-  const advice: Advice = advise(last, prev, { ttl, ...policy }, now, disabled)
-  const left = last ? remainingMs(last, ttl, now) : 0
+  // a keep-alive ping read the entry since: its lifetime counts from the ping
+  const k = keptFor(last, kept)
+  const advice: Advice = advise(last, prev, { ttl, ...policy }, now, disabled, k?.at)
+  const left = last ? remainingMs({ ...last, startedAt: anchorOf(last, kept) }, ttl, now) : 0
   const idleAt = disabled ? undefined : idleCompactAt(last, ttl, idle, now)
-  return { last, advice, left, idleAt }
+  return { last, advice, left, idleAt, kept: k }
 }
 
 // "compacts in 41:12 if idle" until Claude Code compacts on its own, "compacting now (idle)" once that moment has come
@@ -284,17 +394,22 @@ export const register: Register = (on, options) => {
   const wantNotify = options.notify !== false
   const notifyMs = positive(options.notifySeconds, 300) * 1000
   const showIdle = options.idleCompact !== false
+  keepOn = options.keepalive !== false
+  maxPings = Math.min(50, Math.max(1, Math.floor(positive(options.keepaliveMaxPings, 6))))
 
   on('session.start', async ($, e, next) => {
     const r = await next(e)
     forget()
     // a reload (not a new process) finds the conversation's samples in $.state
-    const kept = (await $.state.get(SNAPSHOT).catch(() => undefined))?.value
-    if (kept) {
-      samples = kept.samples
-      pending = kept.pending
-      compacted = kept.compacted ?? undefined
+    const snap = (await $.state.get(SNAPSHOT).catch(() => undefined))?.value
+    if (snap) {
+      samples = snap.samples
+      pending = snap.pending
+      compacted = snap.compacted ?? undefined
+      kept = snap.kept ?? undefined
+      waitingOn = snap.waiting ?? 0
     }
+    keepOff = false
     const none = () => undefined
     env = {
       enable1h: await $.env.get('ENABLE_PROMPT_CACHING_1H').catch(none),
@@ -306,7 +421,7 @@ export const register: Register = (on, options) => {
       disableOpus: await $.env.get('DISABLE_PROMPT_CACHING_OPUS').catch(none),
     }
     pinned = options.ttl === '5m' || options.ttl === '1h'
-    observed = pinned ? undefined : (kept?.observed ?? undefined)
+    observed = pinned ? undefined : (snap?.observed ?? undefined)
     const cwd = await $.session.cwd().catch(() => undefined)
     place = cwd?.split(/[\\/]/).filter(Boolean).at(-1) ?? 'Claude Code'
     const settings = await readSettings($)
@@ -329,21 +444,29 @@ export const register: Register = (on, options) => {
 
     $.ui.log(`cache-meter loaded: ${ttl} cache (${ttlSource})`, { to: 'debug' })
     $.ui.log(`cache-meter: idle compaction ${idle.on ? 'on' : 'off'}, ${idle.why}${idle.known ? '' : ' (rollout flag not found)'}`, { to: 'debug' })
+    $.ui.log(`cache-meter: keep-alive ${keepOn ? `on, at most ${maxPings} pings for one request` : 'off'}`, { to: 'debug' })
 
     timer?.cancel()
     timer = $.clock.every(1000, async () => {
       // the wall clock, read through the engine so a test's mock clock moves it
       const now = await $.clock.now().catch(() => Date.now())
-      const { last, advice, left, idleAt } = current(policy, now)
-      const key = `${advice.kind}|${advice.text}|${left > 0 ? fmtClock(left) : ''}|${showIdle && idleAt ? idleClock(idleAt, now) : ''}`
+      const { last, advice, left, idleAt, kept: k } = current(policy, now)
+      const step = keepStep(now)
+      if (step.act === 'ping' && last) void sendPing($, last)
+      else if (step.act === 'stop' && last) stopKeep($, last, step.why)
+      // the keep-alive pings before the entry lapses: nobody needs telling to send a message
+      const keeping = pinging || step.act === 'wait' || step.act === 'ping'
+      const keepText = keepOn ? (keepaliveNote(k, step, now, pinging, maxPings) ?? '') : ''
+      const key = `${advice.kind}|${advice.text}|${left > 0 ? fmtClock(left) : ''}|${showIdle && idleAt ? idleClock(idleAt, now) : ''}|${keepText}`
       if (key !== lastKey) {
         lastKey = key
         if (showStatus) $.ui.status(shortLine(policy, now))
         $.ui.invalidate('ui.render')
       }
-      if (wantToast && last && left > 0 && promptTokens(last) >= TOAST_MIN_TOKENS) {
-        if (toastedFor !== last.startedAt) {
-          toastedFor = last.startedAt
+      const entry = last ? anchorOf(last, kept) : 0
+      if (wantToast && last && left > 0 && !keeping && promptTokens(last) >= TOAST_MIN_TOKENS) {
+        if (toastedFor !== entry) {
+          toastedFor = entry
           toastLevel = Infinity
         }
         // the first toast comes at warnSeconds, then 10, 3, 2 and 1 seconds; a late tick skips to the newest one
@@ -356,9 +479,9 @@ export const register: Register = (on, options) => {
         }
       }
       if (wantNotify && last) {
-        const step = notifyStep(watch, { entry: last.startedAt, left, size: promptTokens(last), busy }, { thresholdMs: notifyMs, minTokens: TOAST_MIN_TOKENS })
-        watch = step.watch
-        if (step.due) void sendNotice($, noticeText(place, left, promptTokens(last)))
+        const told = notifyStep(watch, { entry, left, size: promptTokens(last), busy: busy || keeping }, { thresholdMs: notifyMs, minTokens: TOAST_MIN_TOKENS })
+        watch = told.watch
+        if (told.due) void sendNotice($, noticeText(place, left, promptTokens(last)))
       }
     })
     return r
@@ -366,7 +489,18 @@ export const register: Register = (on, options) => {
 
   // a main-loop turn runs: "send a message" could not be acted on, so the notification waits
   on('turn.start', async ($, e, next) => {
-    if (!e.agentId) busy = true
+    if (!e.agentId) {
+      busy = true
+      turnNow = e.turnId
+      // the turn's own Stop says again what it leaves running; one cut short says nothing, so nothing is assumed.
+      // A call or request of an earlier turn still counted never settled (an interrupt): it counts no more
+      toolsOut = 0
+      requestsOut = 0
+      if (waitingOn !== 0) {
+        waitingOn = 0
+        save($)
+      }
+    }
     return next(e)
   })
 
@@ -374,6 +508,39 @@ export const register: Register = (on, options) => {
     if (!e.agentId) busy = false
     return next(e)
   })
+
+  if (keepOn) {
+    // a main-loop tool call that runs long (a foreground subagent, a long command): the turn's next request is sure to come
+    on('tool.call', async ($, e, next) => {
+      if (e.agentId) return next(e)
+      toolsOut++
+      try {
+        return await next(e)
+      } finally {
+        toolsOut = Math.max(0, toolsOut - 1)
+      }
+    }).catch(($, e, next) => next(e))
+
+    // a main turn that ends with background subagents or workflows running: the report of each starts the next one
+    on('classic.Stop', async ($, e, next) => {
+      if (!e.agent_id) {
+        const tasks = e.background_tasks ?? []
+        const n = waitsOn(tasks)
+        if (tasks.length > 0) $.ui.log(`cache-meter: the turn left ${tasks.map(t => `${t.type} (${t.status})`).join(', ')} running; the keep-alive waits on ${n}`, { to: 'debug' })
+        if (n !== waitingOn) {
+          waitingOn = n
+          lastKey = ''
+          save($)
+        }
+      }
+      return next(e)
+    }).catch(($, e, next) => next(e))
+
+    on('session.state', async ($, e, next) => {
+      personWaits = e.status === 'waiting'
+      return next(e)
+    })
+  }
 
   on('session.end', async ($, e, next) => {
     // /clear and /resume go on in the same process with another conversation, and
@@ -430,6 +597,8 @@ export const register: Register = (on, options) => {
     // "idle" is not in SessionCompactTrigger yet (d.ts of 2.1.304), hence the string: re-check when it is regenerated
     const trigger = String(e.trigger)
     if (e.agentId || trigger === 'precompute' || 'skip' in r) return r
+    const pinged = keptFor(samples[samples.length - 1], kept)?.n ?? 0
+    kept = undefined
     // no undefined inside: the snapshot in $.state takes JSON only
     compacted = { at: Date.now(), trigger, ...(r.tokensBefore !== undefined && { before: r.tokensBefore }), ...(r.tokensAfter !== undefined && { after: r.tokensAfter }) }
     lastKey = ''
@@ -438,6 +607,8 @@ export const register: Register = (on, options) => {
       const sizes = r.tokensBefore && r.tokensAfter ? ` ${fmtTokens(r.tokensBefore)} → ${fmtTokens(r.tokensAfter)} tokens` : ''
       $.ui.log(`cache-meter: compacted while idle${sizes}, before the ${ttl} cache lapsed`)
       if (showIdle && wantToast) $.ui.toast(`compacted while idle${sizes}: your next message starts from the summary`)
+      // not known beforehand: whether a ping puts Claude Code's idle compaction off
+      if (pinged > 0) $.ui.log('cache-meter: Claude Code compacted the idle conversation although the keep-alive had kept its cache warm. To keep the whole conversation, set "idleCompaction": false in settings')
     }
     if (showStatus) $.ui.status(shortLine(policy, Date.now()))
     $.ui.invalidate('ui.render')
@@ -448,7 +619,14 @@ export const register: Register = (on, options) => {
   on('turn.step', async function* ($, e, next) {
     if (e.agentId) return yield* next(e)
     const startedAt = Date.now()
-    const r = yield* next(e)
+    epoch++
+    requestsOut++
+    let r: TurnStepResult
+    try {
+      r = yield* next(e)
+    } finally {
+      requestsOut = Math.max(0, requestsOut - 1)
+    }
     if (r.usage) {
       const sample: Sample = {
         turnId: e.turnId,
@@ -502,8 +680,9 @@ export const register: Register = (on, options) => {
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     if (!showBand || e.props.hasSurvey) return next(e)
-    const now = Date.now()
-    const { last, advice, left, idleAt } = current(policy, now)
+    // the engine's clock, as the tick reads it, so the band and the keep-alive agree
+    const now = await $.clock.now().catch(() => Date.now())
+    const { last, advice, left, idleAt, kept: k } = current(policy, now)
     if (!last && advice.kind !== 'off') return next(e)
     const { Box, Text } = $.ui.resolve(e)
     const columns = e.viewport?.columns ?? 100
@@ -522,10 +701,12 @@ export const register: Register = (on, options) => {
     // one Text with coloured runs: it cannot break into columns, and it truncates at the end
     const ratio = hitRatio(last)
     const counting = advice.kind !== 'uncached' && advice.kind !== 'off' && advice.kind !== 'cold'
-    const idleNote = showIdle && idleAt !== undefined
+    // past the idle-compaction moment after a ping, whether it still comes is not known: no clock for it
+    const idleNote = showIdle && idleAt !== undefined && !(k !== undefined && k.n > 0 && now >= idleAt)
+    const keepNote = keepOn ? keepaliveNote(k, keepStep(now), now, pinging, maxPings) : undefined
     const resumed = last.turnId.startsWith(RESUMED) && advice.kind === 'warm' ? 'resumed: the next message can reuse it' : undefined
-    // the idle clock names itself: no note after it to repeat what it says
-    const note = idleNote ? undefined : (resumed ?? advice.text)
+    // the idle clock and the keep-alive name themselves: no note after them to repeat what they say
+    const note = idleNote || keepNote ? undefined : (resumed ?? advice.text)
     const sep = <Text dimColor>{' · '}</Text>
     return stack(
       <Text wrap="truncate-end">
@@ -547,8 +728,10 @@ export const register: Register = (on, options) => {
         {counting ? sep : null}
         {counting ? <Text bold color={left > 0 ? lifeColor(left, ttl, policy.warnMs) : 'red'}>{left > 0 ? `expires in ${fmtClock(left)}` : 'expired'}</Text> : null}
         {counting ? <Text dimColor>{` (${ttl} TTL)`}</Text> : null}
+        {keepNote ? sep : null}
+        {keepNote ? <Text color="cyan">{keepNote}</Text> : null}
         {idleNote ? sep : null}
-        {showIdle && idleAt !== undefined ? <Text bold color="magenta">{idleClock(idleAt, now)}</Text> : null}
+        {idleNote && idleAt !== undefined ? <Text bold color="magenta">{idleClock(idleAt, now)}</Text> : null}
         {note ? sep : null}
         {note ? <Text dimColor>{note}</Text> : null}
       </Text>,

@@ -22,7 +22,7 @@ Install only the ones you want; they are independent.
 | Plugin                                   | Kind   | What it does                                                                                                      |
 | ---------------------------------------- | ------ | ----------------------------------------------------------------------------------------------------------------- |
 | [`image-preview`](plugins/image-preview) | mod    | Hover a pasted `[Image #N]` to see the picture, while writing and on sent prompts                                 |
-| [`cache-meter`](plugins/cache-meter)     | mod    | Prompt-cache meter above the prompt: read / wrote / new tokens, countdown to expiry, named misses, session totals |
+| [`cache-meter`](plugins/cache-meter)     | mod    | Prompt-cache meter above the prompt: read / wrote / new tokens, countdown to expiry, named misses; keeps the cache warm while Claude waits on a subagent or workflow |
 | [`queue`](plugins/queue)                 | mod    | Enter while Claude works queues the prompt instead of steering; Send now, edit or cancel each from a band          |
 | [`codex-bridge`](plugins/codex-bridge)   | skills | Consult the local Codex CLI for design review, or delegate implementation to it in a sandbox                      |
 
@@ -43,7 +43,7 @@ Hover `[Image #N]` in the prompt or in a sent message to see the picture: drawn 
 
 <sub>① hit rate · ② the prompt as read + wrote + new tokens · ③ countdown to expiry · ④ countdown to idle compaction</sub>
 
-A band above the prompt with the last request's hit rate, its prompt as read + wrote + new tokens, and a countdown to expiry. Misses are named (lapsed, model or effort changed, prefix changed), and a large expired prompt gets a `/compact` hint. Details: [plugin README](plugins/cache-meter/README.md).
+A band above the prompt with the last request's hit rate, its prompt as read + wrote + new tokens, and a countdown to expiry. Misses are named (lapsed, model or effort changed, prefix changed), and a large expired prompt gets a `/compact` hint. While Claude waits on a background subagent, a workflow or a long tool call, it re-reads the cache shortly before it lapses, so the report does not rewrite the whole conversation. Details: [plugin README](plugins/cache-meter/README.md).
 
 ### queue
 

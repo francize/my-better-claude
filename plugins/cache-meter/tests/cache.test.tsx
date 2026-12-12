@@ -2,6 +2,13 @@
 import { describe, expect, mock, test } from 'claude-code/testing'
 import {
   advise,
+  anchorOf,
+  judgePing,
+  keepAliveStep,
+  keepaliveLead,
+  keepaliveNote,
+  transient,
+  waitsOn,
   lifeColor,
   observeTtl,
   decideTtl,
@@ -25,7 +32,7 @@ import {
   wantsBanner,
   watchFresh,
 } from '../hooks/cache.ts'
-import type { Policy, Sample } from '../hooks/cache.ts'
+import type { KeepAlive, KeepMoment, Policy, Sample } from '../hooks/cache.ts'
 import type { Engine } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
@@ -1057,5 +1064,589 @@ describe('native notification: the default moment', () => {
     await clock.advance(310_000)
     expect(notes).toEqual([])
     expect(calls.toasts?.some(t => /cache expires in/.test(t))).toBe(true)
+  })
+})
+
+// ---- keep-alive ---------------------------------------------------------------
+//
+// Requirements, each with its tests below:
+//   R1  while the conversation waits on work that will send its next request (a
+//       background subagent or workflow left running by the main turn, or a main-loop
+//       tool call still running), the cache is re-read shortly before it lapses: on by
+//       default, off with keepalive: false
+//   R2  a ping is the main thread's last request again with one token out:
+//       $.model.complete({ from: {}, maxTokens: 1 })
+//   R3  each ping is timed from the start of the request before it (the real one, then
+//       each ping), 30 s ahead on a 5-minute cache and 10 minutes ahead on a 1-hour one
+//   R4  never a lapsed entry, never two at once, never one a real request overtook, at
+//       most keepaliveMaxPings for one request
+//   R5  a ping that read the cache goes on; one that wrote it gets one more; one that left
+//       most of its prompt uncached, a refusal or a second write in a row stops them; a
+//       transient failure is tried again; a refused call turns them off for the session
+//   R6  shells, monitors, a new turn, a compaction, /clear and small prompts keep nothing warm
+//   R7  the band says it: when the next ping goes, and how many kept the cache; the
+//       countdown, the toasts and the notification follow the ping
+//   R8  a reload of the module keeps the pings and what the turn left running
+
+describe('keep-alive: what the conversation waits on (R1, R6)', () => {
+  test('subagents, remote agents and workflows count; shells, monitors and finished tasks do not', () => {
+    expect(waitsOn([{ type: 'subagent', status: 'running' }, { type: 'workflow', status: 'pending' }, { type: 'remote_agent', status: 'running' }])).toBe(3)
+    expect(waitsOn([{ type: 'shell', status: 'running' }, { type: 'monitor', status: 'running' }])).toBe(0)
+    expect(waitsOn([{ type: 'subagent', status: 'completed' }, { type: 'workflow', status: 'killed' }, { type: 'subagent', status: 'failed' }])).toBe(0)
+    expect(waitsOn([])).toBe(0)
+    expect(waitsOn(undefined)).toBe(0)
+  })
+})
+
+describe('keep-alive: the rules (R3, R4, R5)', () => {
+  const kept = (over: Partial<KeepAlive> = {}): KeepAlive => ({ of: T0, at: T0, n: 0, ...over })
+  const policy5m = { maxPings: 6, minTokens: 20_000, leadMs: keepaliveLead('5m') }
+  const at = (now: number, over: Partial<KeepMoment> = {}): KeepMoment => ({ last: sample(), kept: undefined, ttl: '5m', now, waiting: true, pinging: false, off: false, ...over })
+
+  test('the lead: 30 s of a 5-minute cache, 10 minutes of a 1-hour one, and ahead of an early idle compaction', () => {
+    expect(keepaliveLead('5m')).toBe(30_000)
+    expect(keepaliveLead('1h')).toBe(600_000)
+    expect(keepaliveLead('1h', idlePolicy({ flag: { mode: 'compact' } }))).toBe(600_000)
+    expect(keepaliveLead('1h', idlePolicy({ flag: { mode: 'compact', fireAtFraction: 0.5 } }))).toBe(1_860_000)
+    expect(keepaliveLead('1h', idlePolicy({ flag: { mode: 'off', fireAtFraction: 0.5 } }))).toBe(600_000)
+  })
+
+  test('due 30 s before a 5-minute entry lapses, counted from the request start', () => {
+    expect(keepAliveStep(at(T0 + 269_999), policy5m)).toEqual({ act: 'wait', dueAt: T0 + 270_000 })
+    expect(keepAliveStep(at(T0 + 270_000), policy5m)).toEqual({ act: 'ping' })
+  })
+
+  test('after a ping, the next is counted from the ping start; pings for an earlier request count for nothing', () => {
+    expect(keepAliveStep(at(T0 + 400_000, { kept: kept({ at: T0 + 271_000, n: 1 }) }), policy5m)).toEqual({ act: 'wait', dueAt: T0 + 541_000 })
+    expect(keepAliveStep(at(T0 + 270_000, { kept: kept({ of: T0 - 1, at: T0 + 200_000, n: 6 }) }), policy5m)).toEqual({ act: 'ping' })
+  })
+
+  test('nothing while not waiting, off, uncached, small, or stopped', () => {
+    expect(keepAliveStep(at(T0 + 280_000, { waiting: false }), policy5m)).toEqual({ act: 'none' })
+    expect(keepAliveStep(at(T0 + 280_000, { off: true }), policy5m)).toEqual({ act: 'none' })
+    expect(keepAliveStep(at(T0 + 280_000, { last: sample({ read: 0, write: 0 }) }), policy5m)).toEqual({ act: 'none' })
+    expect(keepAliveStep(at(T0 + 280_000, { last: sample({ read: 15_000, write: 1_000, fresh: 100 }) }), policy5m)).toEqual({ act: 'none' })
+    expect(keepAliveStep(at(T0 + 280_000, { last: undefined }), policy5m)).toEqual({ act: 'none' })
+    expect(keepAliveStep(at(T0 + 280_000, { kept: kept({ stopped: 'why' }) }), policy5m)).toEqual({ act: 'none' })
+  })
+
+  test('never two at once, never a lapsed entry', () => {
+    expect(keepAliveStep(at(T0 + 280_000, { pinging: true }), policy5m)).toEqual({ act: 'wait', dueAt: T0 + 270_000 })
+    expect(keepAliveStep(at(T0 + 300_000), policy5m)).toEqual({ act: 'stop', why: 'the cache had already lapsed' })
+    expect(keepAliveStep(at(T0 + 3_600_000, { ttl: '1h' }), { ...policy5m, leadMs: 600_000 }).act).toBe('stop')
+  })
+
+  test('the cap is read when the next ping is due, so the last one still counts down its whole lifetime', () => {
+    const k = kept({ at: T0 + 270_000, n: 6 })
+    expect(keepAliveStep(at(T0 + 500_000, { kept: k }), policy5m)).toEqual({ act: 'wait', dueAt: T0 + 540_000 })
+    expect(keepAliveStep(at(T0 + 540_000, { kept: k }), policy5m)).toEqual({ act: 'stop', why: 'sent 6 pings for one request, the most allowed' })
+  })
+
+  test('a failure worth trying again holds the next ping until retryAt', () => {
+    expect(keepAliveStep(at(T0 + 275_000, { kept: kept({ n: 1, retryAt: T0 + 280_000 }) }), policy5m)).toEqual({ act: 'wait', dueAt: T0 + 280_000 })
+    expect(keepAliveStep(at(T0 + 280_000, { kept: kept({ n: 1, retryAt: T0 + 280_000 }) }), policy5m)).toEqual({ act: 'ping' })
+  })
+
+  // measured on 2.1.346: what each ping read, against what the last request of the conversation had cached
+  test('a ping is kept when it read 90% of what the last request cached, as measured between turns and mid-turn after a turn', () => {
+    // between turns, interactive: all of it
+    expect(judgePing(301_502, sample({ read: 300_788, write: 714 }))).toEqual({ kept: true })
+    // mid-turn in a second turn: the turn before, less what this turn added
+    expect(judgePing(29_367, sample({ read: 29_367, write: 33 }))).toEqual({ kept: true })
+  })
+
+  test('a ping that read another prompt, or found the entry gone, is not kept, as measured before any turn had ended', () => {
+    // mid-turn in a first turn: the system prompt alone
+    expect(judgePing(14_208, sample({ read: 14_208, write: 15_111 }))).toEqual({ kept: false, stop: 'a ping read 14.2k of the 29.3k tokens the last request cached' })
+    // at the end of a single-request first turn: a prompt of its own, read in part and written
+    expect(judgePing(16_595, sample({ read: 14_208, write: 15_156 })).kept).toBe(false)
+    expect(judgePing(0, sample()).kept).toBe(false)
+  })
+
+  test('a transient failure: no status, a timeout, an overload or a server error; a refusal or a rate limit is not', () => {
+    for (const status of [null, undefined, 408, 500, 503, 529]) expect(transient(status)).toBe(true)
+    for (const status of [400, 401, 402, 403, 404, 413, 429]) expect(transient(status)).toBe(false)
+  })
+
+  test('the countdown and the advice count from the last ping', () => {
+    const last = sample()
+    expect(anchorOf(last, kept({ at: T0 + 270_000, n: 1 }))).toBe(T0 + 270_000)
+    expect(anchorOf(last, kept({ of: T0 - 5, at: T0 + 270_000 }))).toBe(T0)
+    expect(advise(last, undefined, policy, T0 + 310_000, false).kind).toBe('expired')
+    expect(advise(last, undefined, policy, T0 + 310_000, false, T0 + 270_000).kind).toBe('warm')
+  })
+
+  test('the band words (R7)', () => {
+    const wait = { act: 'wait', dueAt: T0 + 90_000 } as const
+    expect(keepaliveNote(undefined, wait, T0, false, 6)).toBe('keep-alive in 1:30')
+    expect(keepaliveNote(kept({ n: 2 }), wait, T0, false, 6)).toBe('kept warm ×2 · next ping in 1:30')
+    expect(keepaliveNote(kept({ n: 6 }), wait, T0, false, 6)).toBe('kept warm ×6')
+    expect(keepaliveNote(kept({ n: 1 }), { act: 'none' }, T0, true, 6)).toBe('keep-alive: pinging')
+    expect(keepaliveNote(undefined, { act: 'none' }, T0, false, 6)).toBeUndefined()
+  })
+})
+
+// what a ping answered in a live session (2.1.346, Opus 5.5, between turns): the whole prefix read, one token out
+const MEASURED = { isAnswered: false, reason: 'empty-reply', usage: { input_tokens: 70, output_tokens: 1, cache_read_input_tokens: 301_502, cache_creation_input_tokens: 45 }, model: 'claude-opus-5-5' }
+const used = (read: number, write: number, fresh: number) => ({ isAnswered: false, reason: 'empty-reply', usage: { input_tokens: fresh, output_tokens: 1, cache_read_input_tokens: read, cache_creation_input_tokens: write } })
+const apiError = (status: number | null) => ({ isAnswered: false, reason: 'api-error', status, error: 'api_error', usage: { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } })
+
+const SUBAGENT = { id: 'a1', type: 'subagent', status: 'running', description: 'review the diff', agent_type: 'general-purpose' }
+const WORKFLOW = { id: 'w1', type: 'workflow', status: 'running', description: 'audit', name: 'audit' }
+const SHELL = { id: 'b1', type: 'shell', status: 'running', description: 'dev server', command: 'npm run dev' }
+const MONITOR = { id: 'm1', type: 'monitor', status: 'running', description: 'log tail', command: 'tail -f x' }
+
+type Reply = object | 'deny' | Promise<object>
+
+// The module end to end on a mock clock: `reply(n)` answers the n-th ping.
+function keepEngine(on: On, calls: Calls, reply: (n: number) => Reply = () => MEASURED, opts: { cache?: { read: number; write: number; fresh?: number }; env?: Record<string, string>; files?: Record<string, string> } = {}) {
+  const pings: Record<string, unknown>[] = []
+  const clock = mock.clock(on, { now: Date.now() })
+  fakeEngine(on, opts.env ?? {}, calls, opts.cache, [], opts.files ?? {}, 'mock')
+  on('model.complete', async ($, e) => {
+    pings.push(e as never)
+    const r = await reply(pings.length)
+    if (r === 'deny') return { deny: 'no `from` in this Claude Code' } as never
+    return { value: r } as never
+  })
+  on('classic.Stop', () => ({}) as never)
+  on('turn.start', ($, e) => ({ turnId: (e as { turnId: string }).turnId }) as never)
+  on('turn.complete', () => ({ text: '' }) as never)
+  return { clock, pings }
+}
+
+// A request is stamped with Date.now() and the tick reads the mock clock, so in these tests no request
+// follows a clock.advance: it would look as old as the advance. In a session both read the same clock.
+
+// a ping's answer lands after the tick that sent it
+const settle = () => new Promise(r => setTimeout(r, 20))
+const stopWith = ($: Engine, ...tasks: object[]) => $.classic.Stop({ stop_hook_active: false, background_tasks: tasks } as never)
+const bandText = async ($: Engine) => {
+  const ui = await band($)
+  const texts = (await ui.findAll({ type: 'Text' })).map(t => t.text).join('')
+  await ui.unmount()
+  return texts
+}
+// to the moment a 5-minute entry's ping is due (270 s after the request), and just past it
+async function toPing(clock: { advance: (ms: number) => Promise<unknown> }, before = 265_000) {
+  await clock.advance(before)
+  await settle()
+}
+
+describe('keep-alive: between turns (R1, R2, R3)', () => {
+  test('by default, a turn that leaves a subagent running is kept warm: the last request again, one token out, 30 s before a 5-minute cache lapses', async ($, on) => {
+    const calls: Calls = { status: [], logs: [], toasts: [] }
+    const { clock, pings } = keepEngine(on, calls)
+    await $.session.start(START)
+    await step($)
+    await stopWith($, SUBAGENT)
+    expect(await bandText($)).toMatch(/keep-alive in 4:[23]\d/)
+    await toPing(clock)
+    expect(pings).toEqual([])
+    await clock.advance(10_000)
+    await settle()
+    expect(pings.length).toBe(1)
+    expect(pings[0]).toMatchObject({ from: {}, maxTokens: 1 })
+    expect(String(pings[0]?.prompt)).toMatch(/keep-alive/)
+    const text = await bandText($)
+    expect(text).toMatch(/kept warm ×1 · next ping in 4:[23]\d/)
+    // the entry's lifetime counts from the ping now
+    expect(text).toMatch(/expires in 4:[45]\d|expires in 5:00/)
+    expect(calls.logs.join('\n')).toMatch(/keep-alive ping 1: kept, read 302k \+ wrote 45 \+ new 70/)
+  })
+
+  test('each ping is timed from the start of the one before', async ($, on) => {
+    const calls: Calls = { status: [], logs: [], toasts: [] }
+    const { clock, pings } = keepEngine(on, calls)
+    await $.session.start(START)
+    await step($)
+    await stopWith($, SUBAGENT)
+    await toPing(clock, 275_000)
+    expect(pings.length).toBe(1)
+    await toPing(clock, 260_000)
+    expect(pings.length).toBe(1)
+    await toPing(clock, 10_000)
+    expect(pings.length).toBe(2)
+  })
+
+  test('a workflow left running counts as a subagent does', async ($, on) => {
+    const calls: Calls = { status: [], logs: [], toasts: [] }
+    const { clock, pings } = keepEngine(on, calls)
+    await $.session.start(START)
+    await step($)
+    await stopWith($, WORKFLOW)
+    await toPing(clock, 275_000)
+    expect(pings.length).toBe(1)
+  })
+
+  test('a 1-hour cache is pinged 10 minutes before it lapses', { options: { ttl: '1h' } }, async ($, on) => {
+    const calls: Calls = { status: [], logs: [], toasts: [] }
+    const { clock, pings } = keepEngine(on, calls)
+    await $.session.start(START)
+    await step($)
+    await stopWith($, SUBAGENT)
+    await toPing(clock, 2_995_000)
+    expect(pings).toEqual([])
+    await toPing(clock, 10_000)
+    expect(pings.length).toBe(1)
+  })
+
+  test('keepalive: false sends nothing, and the toasts stay as they are', { options: { keepalive: false } }, async ($, on) => {
+    const calls: Calls = { status: [], logs: [], toasts: [] }
+    const { clock, pings } = keepEngine(on, calls)
+    await $.session.start(START)
+    await step($)
+    await stopWith($, SUBAGENT)
+    await toPing(clock, 600_000)
+    expect(pings).toEqual([])
+    expect(calls.toasts?.some(t => /cache expires in/.test(t))).toBe(true)
+    expect(await bandText($)).not.toMatch(/keep-alive|kept warm/)
+  })
+})
+
+describe('keep-alive: what keeps nothing warm (R6)', () => {
+  test('a background shell or monitor: it may run for good', async ($, on) => {
+    const calls: Calls = { status: [], logs: [], toasts: [] }
+    const { clock, pings } = keepEngine(on, calls)
+    await $.session.start(START)
+    await step($)
+    await stopWith($, SHELL, MONITOR)
+    await toPing(clock, 280_000)
+    expect(pings).toEqual([])
+  })
+
+  test('a turn that leaves nothing running', async ($, on) => {
+    const calls: Calls = { status: [], logs: [], toasts: [] }
+    const { clock, pings } = keepEngine(on, calls)
+    await $.session.start(START)
+    await step($)
+    await stopWith($)
+    await toPing(clock, 280_000)
+    expect(pings).toEqual([])
+  })
+
+  test('a new main turn stands the wait down; its own Stop says again what is left running', async ($, on) => {
+    const calls: Calls = { status: [], logs: [], toasts: [] }
+    const { clock, pings } = keepEngine(on, calls)
+    await $.session.start(START)
+    await step($)
+    await stopWith($, SUBAGENT)
+    await $.turn.start({ turnId: 't2', text: '' } as never)
+    await $.turn.complete({ turnId: 't2', reason: 'completed' } as never)
+    await toPing(clock, 280_000)
+    expect(pings).toEqual([])
+  })
+
+  test('a subagent\'s own Stop is not the main turn\'s', async ($, on) => {
+    const calls: Calls = { status: [], logs: [], toasts: [] }
+    const { clock, pings } = keepEngine(on, calls)
+    await $.session.start(START)
+    await step($)
+    await $.classic.Stop({ stop_hook_active: false, agent_id: 'a9', background_tasks: [SUBAGENT] } as never)
+    await toPing(clock, 280_000)
+    expect(pings).toEqual([])
+  })
+
+  test('a prompt under 20k tokens is cheap to write again: not kept warm', async ($, on) => {
+    const calls: Calls = { status: [], logs: [], toasts: [] }
+    const { clock, pings } = keepEngine(on, calls, undefined, { cache: { read: 12_000, write: 500 } })
+    await $.session.start(START)
+    await step($)
+    await stopWith($, SUBAGENT)
+    await toPing(clock, 280_000)
+    expect(pings).toEqual([])
+  })
+
+  test('an entry that lapsed before the wait began is never pinged', async ($, on) => {
+    const calls: Calls = { status: [], logs: [], toasts: [] }
+    const { clock, pings } = keepEngine(on, calls)
+    await $.session.start(START)
+    await step($)
+    await clock.advance(301_000)
+    await stopWith($, SUBAGENT)
+    await toPing(clock, 600_000)
+    expect(pings).toEqual([])
+  })
+
+  test('a compaction ends the pings: the conversation they kept is gone', async ($, on) => {
+    const calls: Calls = { status: [], logs: [], toasts: [] }
+    const { clock, pings } = keepEngine(on, calls)
+    await $.session.start(START)
+    await step($)
+    await stopWith($, SUBAGENT)
+    await new Promise(r => setTimeout(r, 5))
+    await $.session.compact({ trigger: 'auto', messages: [{ role: 'user', text: 'old', toolUses: [], toolResults: [] }] } as never)
+    await toPing(clock, 600_000)
+    expect(pings).toEqual([])
+  })
+
+  test('/clear starts over with nothing to keep warm', async ($, on) => {
+    const calls: Calls = { status: [], logs: [], toasts: [] }
+    const { clock, pings } = keepEngine(on, calls)
+    await $.session.start(START)
+    await step($)
+    await stopWith($, SUBAGENT)
+    await $.session.end({ reason: 'clear', sessionId: 's1' } as never)
+    await toPing(clock, 600_000)
+    expect(pings).toEqual([])
+  })
+})
+
+describe('keep-alive: during a long tool call (R1)', () => {
+  // a tool call the test holds open until it lets go
+  function heldTool(on: On) {
+    let release = () => {}
+    on('tool.call', async () => {
+      await new Promise<void>(r => (release = r))
+      return { result: { stdout: '', stderr: '', interrupted: false } } as never
+    })
+    return () => release()
+  }
+
+  // a turn that ended, then the one that waits on a tool call: a ping re-reads what the first left
+  async function secondTurn($: Engine) {
+    await $.session.start(START)
+    await step($, { turnId: 't0' })
+    await $.turn.start({ turnId: 't1', text: '' } as never)
+    await step($)
+  }
+
+  test('a main-loop tool call still running at the moment is pinged for, once per lifetime', async ($, on) => {
+    const calls: Calls = { status: [], logs: [], toasts: [] }
+    const { clock, pings } = keepEngine(on, calls)
+    const release = heldTool(on)
+    await secondTurn($)
+    const call = $.tool.call({ tool: 'Bash', command: 'sleep 3600' } as never)
+    await toPing(clock, 265_000)
+    expect(pings).toEqual([])
+    await toPing(clock, 10_000)
+    expect(pings.length).toBe(1)
+    await toPing(clock, 260_000)
+    expect(pings.length).toBe(1)
+    release()
+    await call
+    // the call is back: the turn's own next request reads the cache, nothing to wait for
+    await toPing(clock, 600_000)
+    expect(pings.length).toBe(1)
+  })
+
+  test('a tool call that waits on the person (a question, a permission prompt) is not pinged for: they may not come back', async ($, on) => {
+    const calls: Calls = { status: [], logs: [], toasts: [] }
+    const { clock, pings } = keepEngine(on, calls)
+    const release = heldTool(on)
+    on('session.state', ($, e) => ({ status: (e as { status: string }).status }) as never)
+    await secondTurn($)
+    const call = $.tool.call({ tool: 'AskUserQuestion', questions: [] } as never)
+    await $.session.state({ status: 'waiting', waitingFor: 'input needed' } as never)
+    await toPing(clock, 280_000)
+    expect(pings).toEqual([])
+    // answered: the tool runs on, the next request is sure again, and the entry has not lapsed yet
+    await $.session.state({ status: 'busy' } as never)
+    await toPing(clock, 10_000)
+    expect(pings.length).toBe(1)
+    release()
+    await call
+  })
+
+  test('a call an interrupted turn left hanging pings for nothing once the turn is over, nor after the next', async ($, on) => {
+    const calls: Calls = { status: [], logs: [], toasts: [] }
+    const { clock, pings } = keepEngine(on, calls)
+    const release = heldTool(on)
+    await secondTurn($)
+    const call = $.tool.call({ tool: 'Bash', command: 'sleep 3600' } as never)
+    await $.turn.complete({ turnId: 't1', reason: 'interrupted' } as never)
+    await toPing(clock, 280_000)
+    expect(pings).toEqual([])
+    await $.turn.start({ turnId: 't2', text: '' } as never)
+    await toPing(clock, 280_000)
+    expect(pings).toEqual([])
+    release()
+    await call
+  })
+
+  test('a long tool call in the conversation\'s first turn is not pinged for: no turn has ended to re-read', async ($, on) => {
+    const calls: Calls = { status: [], logs: [], toasts: [] }
+    const { clock, pings } = keepEngine(on, calls)
+    const release = heldTool(on)
+    await $.session.start(START)
+    await $.turn.start({ turnId: 't1', text: '' } as never)
+    await step($)
+    const call = $.tool.call({ tool: 'Bash', command: 'sleep 3600' } as never)
+    await toPing(clock, 280_000)
+    expect(pings).toEqual([])
+    release()
+    await call
+  })
+
+  test('a subagent\'s tool call is not the main loop\'s', async ($, on) => {
+    const calls: Calls = { status: [], logs: [], toasts: [] }
+    const { clock, pings } = keepEngine(on, calls)
+    const release = heldTool(on)
+    await secondTurn($)
+    const call = $.tool.call({ tool: 'Bash', command: 'sleep 3600', agentId: 'a1' } as never)
+    await toPing(clock, 280_000)
+    expect(pings).toEqual([])
+    release()
+    await call
+  })
+})
+
+describe('keep-alive: answers (R4, R5)', () => {
+  test('a request that starts while a ping is out takes its place: the ping is not counted', async ($, on) => {
+    const calls: Calls = { status: [], logs: [], toasts: [] }
+    let answer = (_: object) => {}
+    const { clock, pings } = keepEngine(on, calls, () => new Promise<object>(r => (answer = r)))
+    await $.session.start(START)
+    await step($)
+    await stopWith($, SUBAGENT)
+    await toPing(clock, 275_000)
+    expect(pings.length).toBe(1)
+    await $.turn.start({ turnId: 't2', text: '' } as never)
+    await step($, { turnId: 't2' })
+    answer(MEASURED)
+    await settle()
+    expect(await bandText($)).not.toMatch(/kept warm/)
+  })
+
+  test('a ping that wrote the prompt instead of reading it (another prompt, or the entry gone) stops them at once, with a line', async ($, on) => {
+    const calls: Calls = { status: [], logs: [], toasts: [] }
+    const { clock, pings } = keepEngine(on, calls, () => used(1_000, 80_000, 300))
+    await $.session.start(START)
+    await step($)
+    await stopWith($, SUBAGENT)
+    await toPing(clock, 275_000)
+    await toPing(clock, 600_000)
+    expect(pings.length).toBe(1)
+    expect(calls.logs.join('\n')).toMatch(/keep-alive stopped: a ping read 1k of the 81k tokens the last request cached/)
+  })
+
+  test('a ping that read the system prompt alone (the measured first-turn answer) stops them at once', async ($, on) => {
+    const calls: Calls = { status: [], logs: [], toasts: [] }
+    const { clock, pings } = keepEngine(on, calls, () => used(14_208, 0, 14_455))
+    await $.session.start(START)
+    await step($)
+    await stopWith($, SUBAGENT)
+    await toPing(clock, 275_000)
+    await toPing(clock, 600_000)
+    expect(pings.length).toBe(1)
+    expect(await bandText($)).not.toMatch(/kept warm ×1 · next/)
+  })
+
+  test('a refusal (401) stops them with a line; the countdown goes back to the expiry warnings', async ($, on) => {
+    const calls: Calls = { status: [], logs: [], toasts: [] }
+    const { clock, pings } = keepEngine(on, calls, () => apiError(401))
+    await $.session.start(START)
+    await step($)
+    await stopWith($, SUBAGENT)
+    await toPing(clock, 275_000)
+    await toPing(clock, 600_000)
+    expect(pings.length).toBe(1)
+    expect(calls.logs.join('\n')).toMatch(/keep-alive stopped: the API refused a ping \(status 401\)/)
+  })
+
+  test('an overload (529) is tried again a third of the lead later, and counts toward the most', async ($, on) => {
+    const calls: Calls = { status: [], logs: [], toasts: [] }
+    const { clock, pings } = keepEngine(on, calls, n => (n === 1 ? apiError(529) : MEASURED))
+    await $.session.start(START)
+    await step($)
+    await stopWith($, SUBAGENT)
+    await toPing(clock, 271_000)
+    expect(pings.length).toBe(1)
+    await toPing(clock, 11_000)
+    expect(pings.length).toBe(2)
+    expect(await bandText($)).toMatch(/kept warm ×2/)
+  })
+
+  test('a Claude Code that refuses the call turns the keep-alive off for the session: one debug line, no retries', async ($, on) => {
+    const calls: Calls = { status: [], logs: [], toasts: [] }
+    const { clock, pings } = keepEngine(on, calls, () => 'deny')
+    await $.session.start(START)
+    await step($)
+    await stopWith($, SUBAGENT)
+    await toPing(clock, 275_000)
+    await toPing(clock, 600_000)
+    expect(pings.length).toBe(1)
+    expect(calls.logs.filter(l => /keep-alive off for this session/.test(l)).length).toBe(1)
+    expect(await bandText($)).not.toMatch(/keep-alive|kept warm/)
+  })
+
+  test('at most keepaliveMaxPings for one request, then a line', { options: { keepaliveMaxPings: 2 } }, async ($, on) => {
+    const calls: Calls = { status: [], logs: [], toasts: [] }
+    const { clock, pings } = keepEngine(on, calls)
+    await $.session.start(START)
+    await step($)
+    await stopWith($, SUBAGENT)
+    for (let i = 0; i < 4; i++) await toPing(clock, 271_000)
+    expect(pings.length).toBe(2)
+    expect(calls.logs.join('\n')).toMatch(/keep-alive stopped: sent 2 pings for one request/)
+    expect(await bandText($)).toMatch(/kept warm ×2/)
+  })
+})
+
+describe('keep-alive: the countdown, the warnings and a reload (R7, R8)', () => {
+  test('no expiry toast or notification while the keep-alive will ping', { options: { notifySeconds: 120 } }, async ($, on) => {
+    const calls: Calls = { status: [], logs: [], toasts: [] }
+    const { clock, pings } = keepEngine(on, calls)
+    const notes: unknown[] = []
+    on('ui.notify', ($, e) => {
+      notes.push(e)
+      return { value: { isSent: true, channel: 'ghostty' } } as never
+    })
+    await $.session.start(START)
+    await step($)
+    await stopWith($, SUBAGENT)
+    await toPing(clock, 600_000)
+    expect(pings.length).toBe(2)
+    expect(calls.toasts?.filter(t => /cache expires in/.test(t))).toEqual([])
+    expect(notes).toEqual([])
+  })
+
+  test('an idle compaction after a ping is reported, with how to keep the whole conversation', { options: { ttl: '1h' } }, async ($, on) => {
+    const calls: Calls = { status: [], logs: [], toasts: [] }
+    const files = { '/home/me/.claude.json': JSON.stringify({ cachedGrowthBookFeatures: { tengu_sunny_locket: { mode: 'compact' } } }) }
+    const { clock, pings } = keepEngine(on, calls, undefined, { cache: { read: 230_000, write: 1_000 }, env: { HOME: '/home/me' }, files })
+    await $.session.start(START)
+    await step($)
+    await stopWith($, SUBAGENT)
+    // 10 minutes ahead of the hour: before the idle compaction at 54 minutes
+    await toPing(clock, 3_005_000)
+    expect(pings.length).toBe(1)
+    await $.session.compact({ trigger: 'idle', messages: [{ role: 'user', text: 'old', toolUses: [], toolResults: [] }] } as never)
+    expect(calls.logs.join('\n')).toMatch(/compacted the idle conversation although the keep-alive had kept its cache warm.*"idleCompaction": false/)
+  })
+
+  test('a reload mid-turn does not bring back the last turn\'s wait', async ($, on) => {
+    const calls: Calls = { status: [], logs: [], toasts: [] }
+    const { clock, pings } = keepEngine(on, calls)
+    await $.session.start(START)
+    await step($)
+    await stopWith($, SUBAGENT)
+    await $.turn.start({ turnId: 't2', text: '' } as never)
+    await $.session.start(START)
+    await toPing(clock, 280_000)
+    expect(pings).toEqual([])
+  })
+
+  test('the task types a turn left running go to the debug log', async ($, on) => {
+    const calls: Calls = { status: [], logs: [], toasts: [] }
+    keepEngine(on, calls)
+    await $.session.start(START)
+    await step($)
+    await stopWith($, WORKFLOW, SHELL)
+    expect(calls.logs.join('\n')).toMatch(/the turn left workflow \(running\), shell \(running\) running; the keep-alive waits on 1/)
+  })
+
+  test('a reload of the module keeps the pings and what the turn left running', async ($, on) => {
+    const calls: Calls = { status: [], logs: [], toasts: [] }
+    const { clock, pings } = keepEngine(on, calls)
+    await $.session.start(START)
+    await step($)
+    await stopWith($, SUBAGENT)
+    await toPing(clock, 275_000)
+    expect(pings.length).toBe(1)
+    await $.session.start(START)
+    expect(await bandText($)).toMatch(/kept warm ×1/)
+    await toPing(clock, 275_000)
+    expect(pings.length).toBe(2)
   })
 })

@@ -178,14 +178,15 @@ export function noteCommand(seen: readonly string[], command: string): string[] 
   return [...seen.filter(c => c !== command), command].slice(-MAX_AFTER)
 }
 
-export function advise(last: Sample | undefined, prev: Sample | undefined, policy: Policy, now: number, disabled: boolean): Advice {
+/** `keptAt`: when a keep-alive ping last read the entry `last` touched; its lifetime counts from there (anchorOf). */
+export function advise(last: Sample | undefined, prev: Sample | undefined, policy: Policy, now: number, disabled: boolean, keptAt?: number): Advice {
   if (disabled) return { kind: 'off', text: 'prompt caching is off for this model (DISABLE_PROMPT_CACHING*)' }
   if (!last) return { kind: 'cold', text: 'no request yet: the first one writes the cache' }
   if (last.read + last.write === 0) {
     return { kind: 'uncached', text: 'this request was not cached (prompt under the model minimum, or caching off)' }
   }
   const miss = missReason(prev, last, policy.ttl)
-  const left = remainingMs(last, policy.ttl, now)
+  const left = remainingMs(keptAt !== undefined && keptAt > last.startedAt ? { ...last, startedAt: keptAt } : last, policy.ttl, now)
   const size = promptTokens(last)
   if (left <= 0) {
     const big = size >= policy.compactAtTokens
@@ -500,4 +501,155 @@ export function idleCompactAt(last: Sample | undefined, ttl: Ttl, idle: IdleComp
   if (!last || !idle.on || ttl !== '1h') return undefined
   if (promptTokens(last) < idle.minTokens || remainingMs(last, ttl, now) <= 0) return undefined
   return last.startedAt + ttlMs(ttl) * idle.fraction
+}
+
+/**
+ * Keep-alive: while the main conversation waits on work that will send its
+ * next request, re-read its cache shortly before the entry lapses, so that
+ * request reads the conversation instead of writing all of it again.
+ *
+ * What it rests on (Anthropic's prompt-caching documentation, and measured on
+ * Claude Code 2.1.346):
+ *   - a read refreshes an entry's lifetime at no extra cost, on either TTL,
+ *     and the lifetime counts from the start of the request that read it
+ *   - a ping is `$.model.complete({ from: {}, maxTokens: 1 })`: the main
+ *     thread as it stood when its last turn ended, one short user message
+ *     after it, one token out. Between turns that is the last request: the
+ *     ping read all 301,502 tokens it had cached, in about 3 s. During a turn
+ *     it is still the turn before: a ping in a second turn read 29,367 of the
+ *     29,400 the turn's own request had cached, so the next request writes
+ *     only what this turn added. Before any turn has ended there is no such
+ *     snapshot: a ping in a first turn read the system prompt alone (14,208 of
+ *     29,321), and one after a single-request first turn read 16,595 and
+ *     wrote another 12,772 of a prompt of its own
+ *   - a read costs at most 0.1x the input price (0.05x on Opus 5.5, 0.025x on
+ *     Fable 5.2); writing the prefix again costs 1.25x (5m) or 2x (1h). So
+ *     the pings for one request stay cheaper than the one rewrite they save
+ *     while maxPings × 0.1 < 1.25: up to 12. The default, 6, is half of that
+ *
+ * The rules follow magpie's Devin keep-alive (magpie-community/plugins #592,
+ * #626, #1727): a ping is timed from the start of the request before it (the
+ * real one, then each ping), never goes to a lapsed entry, and at most
+ * maxPings go for one request. A ping's own usage cannot tell whether it read
+ * the conversation or a prompt of its own, so it is judged against what the
+ * last request cached (judgePing), and the first that falls short stops them.
+ */
+export type KeepAlive = {
+  /** the request kept warm: its sample's startedAt */
+  of: number
+  /** when the last ping started: the entry's lifetime counts from here */
+  at: number
+  /** pings sent for this request */
+  n: number
+  /** after a failure worth trying again, no ping before this */
+  retryAt?: number
+  /** why the pings stopped for this request; none go after */
+  stopped?: string
+}
+
+export type KeepPolicy = {
+  maxPings: number
+  /** below this prompt size a rewrite costs too little to keep warm */
+  minTokens: number
+  /** how long before the entry lapses a ping goes (keepaliveLead) */
+  leadMs: number
+}
+
+/**
+ * Work the main conversation waits on that ends by reporting back, so its
+ * next request is sure to come: a subagent, a remote agent, a workflow. A
+ * background shell or a monitor can run for good (a dev server, a log tail),
+ * so they keep nothing warm.
+ */
+export function waitsOn(tasks: readonly { type?: string; status?: string }[] | undefined): number {
+  return (tasks ?? []).filter(t => /agent|workflow/i.test(t.type ?? '') && !/^(completed|failed|killed)$/i.test(t.status ?? '')).length
+}
+
+/**
+ * How long before the entry lapses a ping goes: 30 s of a 5-minute cache, 10
+ * minutes of a 1-hour one, and ahead of Claude Code's idle compaction where
+ * that is on (whether a ping puts the compaction off is not known).
+ */
+export function keepaliveLead(ttl: Ttl, idle?: IdleCompact): number {
+  if (ttl === '5m') return 30_000
+  const beforeIdle = idle?.on ? ttlMs('1h') * (1 - idle.fraction) + 60_000 : 0
+  return Math.max(600_000, beforeIdle)
+}
+
+/** The pings kept for `last`; undefined when they were for an earlier request. */
+export function keptFor(last: Sample | undefined, kept: KeepAlive | undefined): KeepAlive | undefined {
+  return last && kept?.of === last.startedAt ? kept : undefined
+}
+
+/** When the entry `last` touched was last read: by the request itself, or by a ping since. */
+export function anchorOf(last: Sample, kept: KeepAlive | undefined): number {
+  return Math.max(last.startedAt, keptFor(last, kept)?.at ?? 0)
+}
+
+/** One clock tick, as keepAliveStep reads it. */
+export type KeepMoment = {
+  last: Sample | undefined
+  kept: KeepAlive | undefined
+  ttl: Ttl
+  now: number
+  /** the conversation waits on work that will send its next request, and none of its own requests is out */
+  waiting: boolean
+  /** a ping is out */
+  pinging: boolean
+  /** caching off for the model, or the conversation compacted since `last` */
+  off: boolean
+}
+
+export type KeepStep = { act: 'none' } | { act: 'wait'; dueAt: number } | { act: 'ping' } | { act: 'stop'; why: string }
+
+/**
+ * What the keep-alive does on this tick: nothing (nothing to keep, or not
+ * waiting), wait for `dueAt`, ping now, or stop for this request and why.
+ * The cap is read when a ping is due, so the last ping's entry still counts
+ * down its whole lifetime.
+ */
+export function keepAliveStep(m: KeepMoment, p: KeepPolicy): KeepStep {
+  const { last } = m
+  if (!m.waiting || m.off || !last || last.read + last.write === 0 || promptTokens(last) < p.minTokens) return { act: 'none' }
+  const kept = keptFor(last, m.kept)
+  if (kept?.stopped) return { act: 'none' }
+  const expiry = anchorOf(last, kept) + ttlMs(m.ttl)
+  const dueAt = Math.max(expiry - p.leadMs, kept?.retryAt ?? 0)
+  if (m.pinging) return { act: 'wait', dueAt }
+  if (m.now >= expiry) return { act: 'stop', why: 'the cache had already lapsed' }
+  if (m.now < dueAt) return { act: 'wait', dueAt }
+  if ((kept?.n ?? 0) >= p.maxPings) return { act: 'stop', why: `sent ${p.maxPings} pings for one request, the most allowed` }
+  return { act: 'ping' }
+}
+
+// what a ping must read of the last request's cached prompt to have renewed it
+export const PING_READS = 0.9
+
+/**
+ * Whether a ping renewed the entry: it read at least 90% of what the last
+ * request had cached (`last.read + last.write`). Less means it read some
+ * other prompt (one built before any turn ended, or one whose turn added
+ * more than a tenth), or the entry was gone; either way more pings would not
+ * help the next request, so they stop.
+ */
+export function judgePing(read: number, last: Sample): { kept: boolean; stop?: string } {
+  const cached = last.read + last.write
+  if (read >= cached * PING_READS) return { kept: true }
+  return { kept: false, stop: `a ping read ${fmtTokens(read)} of the ${fmtTokens(cached)} tokens the last request cached` }
+}
+
+/** A failed ping worth trying again: no status (the network), a timeout, an overload or a server error. */
+export function transient(status: number | null | undefined): boolean {
+  return status == null || status === 408 || status >= 500
+}
+
+/** The band's keep-alive words; undefined when there is nothing to say. */
+export function keepaliveNote(kept: KeepAlive | undefined, step: KeepStep, now: number, pinging: boolean, maxPings: number): string | undefined {
+  if (pinging) return 'keep-alive: pinging'
+  const n = kept?.n ?? 0
+  if (step.act === 'wait' && n < maxPings) {
+    const inTime = fmtClock(step.dueAt - now)
+    return n > 0 ? `kept warm ×${n} · next ping in ${inTime}` : `keep-alive in ${inTime}`
+  }
+  return n > 0 ? `kept warm ×${n}` : undefined
 }

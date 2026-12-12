@@ -1,4 +1,4 @@
-// The contract must be self-contained: these mirror Sample and Ttl in ../hooks/cache.ts.
+// The contract must be self-contained: these mirror Sample, KeepAlive and Ttl in ../hooks/cache.ts.
 export type KeptSample = {
   turnId: string
   index: number
@@ -12,6 +12,14 @@ export type KeptSample = {
   after?: readonly string[]
 }
 
+export type KeptPings = {
+  of: number
+  at: number
+  n: number
+  retryAt?: number
+  stopped?: string
+}
+
 /** What the meter knows about the conversation, kept in $.state so a reload of the module (an option changed in /config, /reload-plugins, a respawned hooks worker) picks up where it was. */
 export type Snapshot = {
   samples: KeptSample[]
@@ -19,6 +27,10 @@ export type Snapshot = {
   compacted: { at: number; trigger: string; before?: number; after?: number } | null
   /** slash commands run since the last request */
   pending: string[]
+  /** the keep-alive's pings for the last request; absent in a snapshot from before 0.0.3 */
+  kept?: KeptPings | null
+  /** the background subagents and workflows the last main turn left running */
+  waiting?: number
 }
 
 declare module 'claude-code' {

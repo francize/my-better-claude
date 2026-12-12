@@ -21,7 +21,7 @@
 | 插件                                     | 类型   | 功能                                                                         |
 | ---------------------------------------- | ------ | ---------------------------------------------------------------------------- |
 | [`image-preview`](plugins/image-preview) | mod    | 鼠标悬停在粘贴的 `[Image #N]` 上预览图片，输入时和已发送的消息里都可以       |
-| [`cache-meter`](plugins/cache-meter)     | mod    | 输入框上方的缓存仪表：read / wrote / new token、过期倒计时、未命中原因、会话累计 |
+| [`cache-meter`](plugins/cache-meter)     | mod    | 输入框上方的缓存仪表：read / wrote / new token、过期倒计时、未命中原因；Claude 等 subagent 或 workflow 时保持缓存有效 |
 | [`queue`](plugins/queue)                 | mod    | Claude 忙时按 Enter 进入队列而不是 steer；每条可 Send now、edit、cancel        |
 | [`codex-bridge`](plugins/codex-bridge)   | skills | 请本地 Codex CLI 评审设计，或在沙箱里把实现交给它                            |
 
@@ -41,7 +41,7 @@
 
 <sub>① 命中率 · ② 按 read + wrote + new 拆开的 prompt · ③ 过期倒计时 · ④ 空闲压缩倒计时</sub>
 
-输入框上方的状态条，显示上一次请求的命中率、按 read + wrote + new 拆开的 prompt 和过期倒计时。未命中时写明原因（过期、换了模型或 effort、前缀变了），大上下文缓存过期时提示 `/compact`。详见 [插件 README](plugins/cache-meter/README.zh-CN.md)。
+输入框上方的状态条，显示上一次请求的命中率、按 read + wrote + new 拆开的 prompt 和过期倒计时。未命中时写明原因（过期、换了模型或 effort、前缀变了），大上下文缓存过期时提示 `/compact`。Claude 等后台 subagent、workflow 或长工具调用时，会在缓存过期前重新读一次，结果回来时不用重写整个会话。详见 [插件 README](plugins/cache-meter/README.zh-CN.md)。
 
 ### queue
 

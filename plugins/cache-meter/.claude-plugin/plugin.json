@@ -1,7 +1,7 @@
 {
   "name": "cache-meter",
-  "version": "0.0.2",
-  "description": "Prompt-cache meter above the prompt: the hit rate and the prompt as read + wrote + new, a live countdown to expiry, named misses, and when to /compact or /clear. Slash commands like /effort never reset it.",
+  "version": "0.0.3",
+  "description": "Prompt-cache meter above the prompt: the hit rate and the prompt as read + wrote + new, a live countdown to expiry, named misses, and when to /compact or /clear. Keeps the cache warm while Claude waits on a background subagent, a workflow or a long tool call. Slash commands like /effort never reset it.",
   "author": {
     "name": "francize",
     "url": "https://github.com/francize"
@@ -75,6 +75,18 @@
       "title": "Idle compaction",
       "description": "When Claude Code will compact a large conversation by itself before its 1-hour cache lapses (Claude Code 2.1.290+), count down to that moment in the band and say when it happened",
       "default": true
+    },
+    "keepalive": {
+      "type": "boolean",
+      "title": "Keep the cache warm while Claude waits",
+      "description": "While the conversation waits on its own work (a background subagent or workflow left running at the end of a turn, or, after the first turn, a tool call still running that waits on nobody), re-read its cache shortly before it lapses (30 s before a 5-minute cache, 10 minutes before a 1-hour one), so the next request reads the conversation instead of writing it again. Each ping is the last request again with one token out, billed as a cache read of the prompt. Prompts of 20k tokens or more; checked on Claude Code 2.1.346, and off by itself where the call is refused",
+      "default": true
+    },
+    "keepaliveMaxPings": {
+      "type": "number",
+      "title": "Keep-alive pings per request",
+      "description": "The most pings for one request (1 to 50). A ping costs at most a tenth of the input price and a rewrite 1.25x (5-minute cache) or 2x (1-hour), so up to 12 pings cost less than the rewrite they save; 6 keep a 5-minute cache for about half an hour and a 1-hour one for about 6 hours",
+      "default": 6
     }
   }
 }
