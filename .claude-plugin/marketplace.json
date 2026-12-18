@@ -33,7 +33,7 @@
       "name": "cache-meter",
       "source": "./plugins/cache-meter",
       "description": "Prompt-cache meter above the prompt: the hit rate and the prompt as read + wrote + new, a live countdown to expiry, named misses, and when to /compact or /clear. Keeps the cache warm while Claude waits on a background subagent, a workflow or a long tool call. Slash commands like /effort never reset it.",
-      "version": "0.0.3",
+      "version": "0.0.4",
       "author": {
         "name": "francize",
         "url": "https://github.com/francize"

@@ -10,6 +10,8 @@ export type KeptSample = {
   output: number
   effort?: string | number
   after?: readonly string[]
+  /** when a keep-alive ping last got an answer for this request's entry; absent in a snapshot from before 0.0.4 */
+  pingedAt?: number
 }
 
 export type KeptPings = {

@@ -1,6 +1,6 @@
 {
   "name": "cache-meter",
-  "version": "0.0.3",
+  "version": "0.0.4",
   "description": "Prompt-cache meter above the prompt: the hit rate and the prompt as read + wrote + new, a live countdown to expiry, named misses, and when to /compact or /clear. Keeps the cache warm while Claude waits on a background subagent, a workflow or a long tool call. Slash commands like /effort never reset it.",
   "author": {
     "name": "francize",
@@ -79,14 +79,14 @@
     "keepalive": {
       "type": "boolean",
       "title": "Keep the cache warm while Claude waits",
-      "description": "While the conversation waits on its own work (a background subagent or workflow left running at the end of a turn, or, after the first turn, a tool call still running that waits on nobody), re-read its cache shortly before it lapses (30 s before a 5-minute cache, 10 minutes before a 1-hour one), so the next request reads the conversation instead of writing it again. Each ping is the last request again with one token out, billed as a cache read of the prompt. Prompts of 20k tokens or more; checked on Claude Code 2.1.346, and off by itself where the call is refused",
+      "description": "While the conversation waits on its own work (a background subagent or workflow left running at the end of a turn, or, after the conversation's first request, a tool call still running that waits on nobody), re-read its cache shortly before it lapses (a minute before a 5-minute cache, 10 minutes before a 1-hour one), so the next request reads the conversation instead of writing it again. Each ping is the conversation again with one token out, billed as a cache read of the prompt. Prompts of 20k tokens or more; checked on Claude Code 2.1.346 and 2.1.351, and off by itself where the call is refused",
       "default": true
     },
     "keepaliveMaxPings": {
       "type": "number",
       "title": "Keep-alive pings per request",
-      "description": "The most pings for one request (1 to 50). A ping costs at most a tenth of the input price and a rewrite 1.25x (5-minute cache) or 2x (1-hour), so up to 12 pings cost less than the rewrite they save; 6 keep a 5-minute cache for about half an hour and a 1-hour one for about 6 hours",
-      "default": 6
+      "description": "The most pings for one request, 1 to 50; 0 sets it: as many as cost half of the rewrite they save. On a subscription that is 20 pings on Opus 5.5 and Fable 5.2, about 17½ hours of waiting (measured: a read weighs about 1/50 of a 1-hour write in the usage windows), and 10 on a model not measured. On an API key it follows the price list: 6 pings on a 5-minute cache at the usual read price, and on a 1-hour cache 10, 20 (Opus 5.5, Sonnet 5.5) or 40 (Fable 5.2). A number saved earlier stays as it is",
+      "default": 0
     }
   }
 }

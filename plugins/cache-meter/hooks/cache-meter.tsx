@@ -41,22 +41,24 @@
  *     plugin writes no OSC 7501: Claude Code owns that stream
  *   - keep-alive: while the conversation waits on work that will send its next
  *     request (between turns, a background subagent or workflow, from
- *     `classic.Stop`'s background_tasks; after the first turn, a main-loop tool
- *     call still running that waits on nobody, from `tool.call` and
- *     `session.state`), the clock re-reads the cache shortly before it lapses
- *     with `$.model.complete({ from: {}, maxTokens: 1 })`, the main thread as
- *     its last turn left it with one token out, so the next request reads the
- *     conversation instead of writing it again (see keepAliveStep and
- *     judgePing in ./cache.ts)
+ *     `classic.Stop`'s background_tasks; after the conversation's first
+ *     request, a main-loop tool call still running that waits on nobody, from
+ *     `tool.call` and `session.state`), the clock re-reads the cache shortly
+ *     before it lapses with `$.model.complete({ from: {}, maxTokens: 1 })`, the
+ *     main thread's transcript up to any tool call still out with one token
+ *     out, so the next request reads the conversation instead of writing it
+ *     again (see keepAliveStep and judgePing in ./cache.ts)
  *
  * The lifetime is counted from the start of the request that last wrote or read
  * the cache, as Anthropic documents it. Which lifetime Claude Code asked for
  * follows its documented rules (see decideTtl in ./cache.ts): FORCE_PROMPT_CACHING_5M,
  * CLAUDE_CODE_PROMPT_CACHE_TTL, the promptCacheTtl setting, ENABLE_PROMPT_CACHING_1H,
- * then the account (1 hour on a Claude subscription, 5 minutes otherwise). The
- * API names the TTL of a write but the mod API passes on only the token counts,
- * so the mod also watches the gaps between requests (a hit after more than 5
- * minutes proves 1 hour; see observeTtl). `ttl: "5m" | "1h"` pins it.
+ * then the account (1 hour on a Claude subscription, 5 minutes otherwise). A
+ * response that wrote the cache names the lifetime it wrote for (turn.step's
+ * usage, 2.1.346), and that settles it (writtenTtl). Where none is named the
+ * mod watches the gaps between requests instead: a hit more than 5 minutes
+ * after the entry was last read, a keep-alive ping included, proves 1 hour
+ * (observeTtl). `ttl: "5m" | "1h"` pins it.
  *
  * Needs Claude Code >= 2.1.295 ($.ui.notify); the keep-alive needs `$.model.complete`
  * with `from`, checked on 2.1.346, and stays off for the session where it is refused.
@@ -72,12 +74,14 @@
  *   notifySeconds: number       countdown threshold for the native notification (default 300; none on a 5-minute cache)
  *   idleCompact: boolean        idle compaction countdown and notice (default true)
  *   keepalive: boolean          keep the cache warm while the conversation waits on its own work (default true)
- *   keepaliveMaxPings: number   the most pings for one request (default 6, 1 to 50)
+ *   keepaliveMaxPings: number   the most pings for one request, 1 to 50 (default 0: half of what the rewrite costs, by the price list or a subscription's measured weights)
  */
 import type { EngineInterface, Register, TurnStepResult } from 'claude-code'
 import {
   advise,
   anchorOf,
+  autoMaxPings,
+  MAX_PINGS,
   judgePing,
   keepAliveStep,
   keepaliveLead,
@@ -109,6 +113,7 @@ import {
   ttlMs,
   wantsBanner,
   watchFresh,
+  writtenTtl,
 } from './cache.ts'
 import type { Account, Advice, CacheEnv, IdleCompact, KeepAlive, KeepStep, Sample, Ttl, Watch } from './cache.ts'
 import { noteCommand } from './cache.ts'
@@ -155,7 +160,8 @@ const BANNER_TITLE = 'cache-meter'
 const BANNER = ['osascript', '-e', 'on run argv', '-e', 'display notification (item 1 of argv) with title (item 2 of argv)', '-e', 'end run']
 // the keep-alive: its options, the pings for the last request, and what the conversation waits on
 let keepOn = true
-let maxPings = 6
+// the option's number; undefined leaves it to the price (autoMaxPings)
+let maxPings: number | undefined
 // refused before it went (a Claude Code without `from`): not tried again in this process
 let keepOff = false
 let kept: KeepAlive | undefined
@@ -169,11 +175,9 @@ let personWaits = false
 let pinging = false
 // main-loop requests started: a ping that one overtook is not counted
 let epoch = 0
-// the main turn running now: a ping during it reads the conversation as the turn before it left it
-let turnNow: string | undefined
 // what a ping sends after the transcript; the model reads it and writes one token
 const KEEPALIVE_PROMPT = 'cache keep-alive: nothing to answer'
-// a ping that takes longer counts as failed and is tried again
+// the longest a ping's answer is waited for, and less where the entry lapses sooner: one given up counts as failed
 const PING_TIMEOUT_MS = 60_000
 
 const SNAPSHOT = { plugin: 'cache-meter', key: 'snapshot' } as const
@@ -230,29 +234,34 @@ function forget() {
   epoch++
 }
 
+// The most pings for the last request: the option's number, or as many as cost half of the rewrite they save.
+const pingCap = () => maxPings ?? autoMaxPings(ttl, samples[samples.length - 1]?.model ?? '', account)
+
 // The keep-alive's step on this tick (keepAliveStep in ./cache.ts); none while it is off.
 function keepStep(now: number): KeepStep {
   if (!keepOn || keepOff) return { act: 'none' }
   const last = samples[samples.length - 1]
   const off = !last || isCachingDisabled(last.model, env) || (compacted !== undefined && compacted.at > last.startedAt)
   // the next request is sure to come: a main-loop tool call runs in a running turn and waits on no person,
-  // or the turn ended with background agents running. A ping during a turn re-reads the conversation as its
-  // last ended turn left it (a resumed one's too): before one has ended there is none to re-read
-  const ended = samples.some(s => s.turnId !== turnNow)
-  const waiting = requestsOut === 0 && ((busy && toolsOut > 0 && !personWaits && ended) || (!busy && waitingOn > 0))
-  return keepAliveStep({ last, kept, ttl, now, waiting, pinging, off }, { maxPings, minTokens: TOAST_MIN_TOKENS, leadMs: keepaliveLead(ttl, idle) })
+  // or the turn ended with background agents running. A ping during a tool call re-reads the transcript up
+  // to that call: the conversation's first request (the first since a compaction) has nothing before its own
+  const since = compacted?.at ?? 0
+  const earlier = samples.filter(s => s.startedAt > since).length >= 2
+  const waiting = requestsOut === 0 && ((busy && toolsOut > 0 && !personWaits && earlier) || (!busy && waitingOn > 0))
+  return keepAliveStep({ last, kept, ttl, now, waiting, pinging, off }, { maxPings: pingCap(), minTokens: TOAST_MIN_TOKENS, leadMs: keepaliveLead(ttl, idle) })
 }
 
-// One ping: the main thread's last request again, one token out. A refusal turns the keep-alive off for the
-// session; a failure worth trying again waits a third of the lead; a ping a real request overtook is not counted.
-async function sendPing($: EngineInterface, last: Sample) {
+// One ping: the main thread's transcript again, one token out, given up at `by`, when the entry lapses. A
+// refusal turns the keep-alive off for the session; a failure worth trying again waits a third of the lead;
+// a ping a real request overtook is not counted.
+async function sendPing($: EngineInterface, last: Sample, by: number) {
   pinging = true
   const was = epoch
   const at = await $.clock.now().catch(() => Date.now())
   const base: KeepAlive = keptFor(last, kept) ?? { of: last.startedAt, at: last.startedAt, n: 0 }
   let r: Awaited<ReturnType<EngineInterface['model']['complete']>>
   try {
-    r = await $.model.complete({ from: {}, prompt: KEEPALIVE_PROMPT, maxTokens: 1, timeoutMs: PING_TIMEOUT_MS })
+    r = await $.model.complete({ from: {}, prompt: KEEPALIVE_PROMPT, maxTokens: 1, timeoutMs: Math.max(1_000, Math.min(PING_TIMEOUT_MS, by - at)) })
   } catch (err) {
     pinging = false
     keepOff = true
@@ -268,7 +277,8 @@ async function sendPing($: EngineInterface, last: Sample) {
   if (r.isAnswered || r.reason === 'empty-reply') {
     const u = { read: r.usage.cache_read_input_tokens, write: r.usage.cache_creation_input_tokens, fresh: r.usage.input_tokens }
     const v = judgePing(u.read, last)
-    kept = { of: base.of, at, n, ...(v.stop !== undefined && { stopped: v.stop }) }
+    // a ping that fell short renewed nothing to count on: the lifetime stays with the last read that did
+    kept = v.stop === undefined ? { of: base.of, at, n } : { ...base, n, stopped: v.stop }
     $.ui.log(`cache-meter: keep-alive ping ${n}: ${v.kept ? 'kept' : 'lost'}, read ${fmtTokens(u.read)} + wrote ${fmtTokens(u.write)} + new ${fmtTokens(u.fresh)} in ${(ms / 1000).toFixed(1)}s`, { to: 'debug' })
     if (v.stop !== undefined) $.ui.log(`cache-meter: keep-alive stopped: ${v.stop}`)
   } else if (r.reason === 'api-error' && !transient(r.status)) {
@@ -395,7 +405,8 @@ export const register: Register = (on, options) => {
   const notifyMs = positive(options.notifySeconds, 300) * 1000
   const showIdle = options.idleCompact !== false
   keepOn = options.keepalive !== false
-  maxPings = Math.min(50, Math.max(1, Math.floor(positive(options.keepaliveMaxPings, 6))))
+  const askedPings = Math.floor(positive(options.keepaliveMaxPings, 0))
+  maxPings = askedPings >= 1 ? Math.min(MAX_PINGS, askedPings) : undefined
 
   on('session.start', async ($, e, next) => {
     const r = await next(e)
@@ -444,7 +455,7 @@ export const register: Register = (on, options) => {
 
     $.ui.log(`cache-meter loaded: ${ttl} cache (${ttlSource})`, { to: 'debug' })
     $.ui.log(`cache-meter: idle compaction ${idle.on ? 'on' : 'off'}, ${idle.why}${idle.known ? '' : ' (rollout flag not found)'}`, { to: 'debug' })
-    $.ui.log(`cache-meter: keep-alive ${keepOn ? `on, at most ${maxPings} pings for one request` : 'off'}`, { to: 'debug' })
+    $.ui.log(`cache-meter: keep-alive ${keepOn ? `on, ${maxPings === undefined ? 'as many pings for one request as cost half a rewrite' : `at most ${maxPings} pings for one request`}` : 'off'}`, { to: 'debug' })
 
     timer?.cancel()
     timer = $.clock.every(1000, async () => {
@@ -452,11 +463,11 @@ export const register: Register = (on, options) => {
       const now = await $.clock.now().catch(() => Date.now())
       const { last, advice, left, idleAt, kept: k } = current(policy, now)
       const step = keepStep(now)
-      if (step.act === 'ping' && last) void sendPing($, last)
+      if (step.act === 'ping' && last) void sendPing($, last, step.by)
       else if (step.act === 'stop' && last) stopKeep($, last, step.why)
       // the keep-alive pings before the entry lapses: nobody needs telling to send a message
       const keeping = pinging || step.act === 'wait' || step.act === 'ping'
-      const keepText = keepOn ? (keepaliveNote(k, step, now, pinging, maxPings) ?? '') : ''
+      const keepText = keepOn ? (keepaliveNote(k, step, now, pinging, pingCap()) ?? '') : ''
       const key = `${advice.kind}|${advice.text}|${left > 0 ? fmtClock(left) : ''}|${showIdle && idleAt ? idleClock(idleAt, now) : ''}|${keepText}`
       if (key !== lastKey) {
         lastKey = key
@@ -491,7 +502,6 @@ export const register: Register = (on, options) => {
   on('turn.start', async ($, e, next) => {
     if (!e.agentId) {
       busy = true
-      turnNow = e.turnId
       // the turn's own Stop says again what it leaves running; one cut short says nothing, so nothing is assumed.
       // A call or request of an earlier turn still counted never settled (an interrupt): it counts no more
       toolsOut = 0
@@ -628,6 +638,11 @@ export const register: Register = (on, options) => {
       requestsOut = Math.max(0, requestsOut - 1)
     }
     if (r.usage) {
+      // a keep-alive ping read the last request's entry since: the lifetime this request met counts from the ping
+      const before = samples[samples.length - 1]
+      const pings = keptFor(before, kept)
+      const pingedAt = before && pings && pings.at > before.startedAt ? pings.at : undefined
+      if (before && pingedAt !== undefined) samples[samples.length - 1] = { ...before, pingedAt }
       const sample: Sample = {
         turnId: e.turnId,
         index: e.index,
@@ -653,16 +668,23 @@ export const register: Register = (on, options) => {
           ttl = baseTtl
           ttlSource = envSource
         }
-        const seen = observeTtl(samples[samples.length - 2], samples[samples.length - 1], observed)
+        // the lifetime the response names for its own write; where it names none, what the requests' timing shows,
+        // unless the pings before it stopped short (a miss may have written the prompt anew: a hit then proves nothing)
+        const named = writtenTtl(r.usage)
+        const seen = named ?? (pings?.stopped ? observed : observeTtl(samples[samples.length - 2], sample, observed))
         if (seen !== observed) {
           observed = seen
           ttl = seen ?? baseTtl
-          ttlSource = `observed from request timing; ${envSource} said ${baseTtl}`
+          ttlSource = `${named ? "the last write's own lifetime" : 'observed from request timing'}; ${envSource} said ${baseTtl}`
           $.ui.log(`cache-meter: cache lifetime is ${ttl} (${ttlSource})`, { to: 'debug' })
         }
       }
       // seen here from its start: armed now, so a reply longer than the lifetime less notifySeconds still gets its notice
       watch = watchFresh(sample.startedAt, promptTokens(sample), { thresholdMs: notifyMs, minTokens: TOAST_MIN_TOKENS, lifetimeMs: ttlMs(ttl) })
+      // what the pings came to: the one figure that says whether they saved the rewrite
+      if (pings && pingedAt !== undefined) {
+        $.ui.log(`cache-meter: after ${pings.n} keep-alive ping${pings.n === 1 ? '' : 's'} the next request read ${fmtTokens(sample.read)} and wrote ${fmtTokens(sample.write)} tokens`)
+      }
       lastKey = ''
       save($)
       if (showStatus) $.ui.status(shortLine(policy, Date.now()))
@@ -703,7 +725,7 @@ export const register: Register = (on, options) => {
     const counting = advice.kind !== 'uncached' && advice.kind !== 'off' && advice.kind !== 'cold'
     // past the idle-compaction moment after a ping, whether it still comes is not known: no clock for it
     const idleNote = showIdle && idleAt !== undefined && !(k !== undefined && k.n > 0 && now >= idleAt)
-    const keepNote = keepOn ? keepaliveNote(k, keepStep(now), now, pinging, maxPings) : undefined
+    const keepNote = keepOn ? keepaliveNote(k, keepStep(now), now, pinging, pingCap()) : undefined
     const resumed = last.turnId.startsWith(RESUMED) && advice.kind === 'warm' ? 'resumed: the next message can reuse it' : undefined
     // the idle clock and the keep-alive name themselves: no note after them to repeat what they say
     const note = idleNote || keepNote ? undefined : (resumed ?? advice.text)

@@ -58,6 +58,8 @@ export type Sample = {
   effort?: string | number
   /** the slash commands run since the request before, for naming a miss */
   after?: readonly string[]
+  /** when a keep-alive ping last got an answer for the entry this request touched; set once the next request takes its place */
+  pingedAt?: number
 }
 
 export type AdviceKind = 'off' | 'cold' | 'uncached' | 'warm' | 'soon' | 'expired' | 'miss'
@@ -153,10 +155,14 @@ export function remainingMs(s: Sample, ttl: Ttl, now: number): number {
   return Math.max(0, expiresAt(s, ttl) - now)
 }
 
+/** When the entry `s` touched was last read, once a later request has taken its place: by `s` itself, or by a keep-alive ping after it. */
+export const lastReadAt = (s: Sample) => Math.max(s.startedAt, s.pingedAt ?? 0)
+
 /**
  * Why a request that should have read the cache wrote it instead; undefined
  * when it did not miss. A prompt that shrank is a /compact or /clear, not a
- * miss, and the first request of a session has nothing to read.
+ * miss, and the first request of a session has nothing to read. The lifetime
+ * counts from the last read of the entry, a keep-alive ping included.
  */
 export function missReason(prev: Sample | undefined, cur: Sample, ttl: Ttl): string | undefined {
   if (!prev) return undefined
@@ -165,7 +171,7 @@ export function missReason(prev: Sample | undefined, cur: Sample, ttl: Ttl): str
   if (cur.read >= before * 0.5 || cur.write === 0) return undefined
   if (cur.model !== prev.model) return `model changed (${prev.model} to ${cur.model})`
   if (cur.effort !== prev.effort) return `effort changed (${prev.effort ?? 'none'} to ${cur.effort ?? 'none'})`
-  if (cur.startedAt - prev.startedAt > ttlMs(ttl)) return `the ${ttl} cache had lapsed`
+  if (cur.startedAt - lastReadAt(prev) > ttlMs(ttl)) return `the ${ttl} cache had lapsed`
   const after = cur.after?.length ? ` after ${cur.after.map(c => `/${c}`).join(', ')}` : ''
   return `the prompt prefix changed${after} (tools, system prompt or CLAUDE.md)`
 }
@@ -320,24 +326,28 @@ const SLACK_MS = 10_000
 
 /**
  * What the traffic says about the cache lifetime, given the request before and
- * `known`, what earlier requests already showed.
+ * `known`, what earlier requests already showed. The gap is counted from the
+ * last read of the entry: the request before, or a keep-alive ping after it
+ * (lastReadAt). Counted from the request alone, the hit a ping made possible
+ * passed a 5-minute cache off as a 1-hour one (2.1.346 and 2.1.351: a hit
+ * 334 s after the request, 64 s after the ping that kept the entry).
  *
  *   - a hit (the cache served at least half of the previous prompt) more than
- *     5 minutes after the previous request began proves the 1-hour lifetime,
- *     and nothing later undoes it: a miss afterwards is more likely a changed
- *     prefix than a lapse
+ *     5 minutes after that last read proves the 1-hour lifetime, and no timing
+ *     later undoes it: a miss afterwards is more likely a changed prefix than
+ *     a lapse
  *   - a miss with the same model and a prompt that did not shrink, 5 minutes to
- *     an hour after the previous request, says the entry lapsed: 5 minutes
- *     (weaker: a changed prefix looks the same, so a later hit overrules it);
- *     not across an effort change, which can rewrite the messages whatever
- *     the lifetime
+ *     an hour after it, says the entry lapsed: 5 minutes (weaker: a changed
+ *     prefix looks the same, so a later hit overrules it); not across an
+ *     effort change, which can rewrite the messages whatever the lifetime
  *
- * Needed because the API names the TTL of a write (`cache_creation.ephemeral_*`)
- * but Claude Code's mod API passes on only the four token counts.
+ * Only for a response that names no lifetime for its write (writtenTtl): a
+ * provider that reports none, or a Claude Code whose mod API passed on the four
+ * token counts alone (before 2.1.346).
  */
 export function observeTtl(prev: Sample | undefined, cur: Sample, known: Ttl | undefined): Ttl | undefined {
   if (!prev || prev.read + prev.write === 0 || cur.model !== prev.model) return known
-  const gap = cur.startedAt - prev.startedAt
+  const gap = cur.startedAt - lastReadAt(prev)
   const before = promptTokens(prev)
   if (gap <= ttlMs('5m') + SLACK_MS) return known
   if (cur.read >= before * 0.5) return '1h'
@@ -369,6 +379,19 @@ type Entry = {
 }
 
 const count = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : 0)
+
+/**
+ * The lifetime a response's cache write asked for, as the API names it:
+ * `cache_creation` in a transcript, the same two counts on turn.step's usage
+ * (TurnUsage, 2.1.346). Undefined where it wrote nothing or names none. A
+ * request may mark a longer lifetime only ahead of a shorter one, so where
+ * one wrote both, the conversation's end was written for five minutes.
+ */
+export function writtenTtl(split: { ephemeral_1h_input_tokens?: unknown; ephemeral_5m_input_tokens?: unknown } | undefined): Ttl | undefined {
+  if (count(split?.ephemeral_5m_input_tokens) > 0) return '5m'
+  if (count(split?.ephemeral_1h_input_tokens) > 0) return '1h'
+  return undefined
+}
 
 /**
  * The main loop's requests in a transcript (Claude Code's JSONL), oldest first,
@@ -413,9 +436,7 @@ export function fromTranscript(text: string): { samples: Sample[]; ttl?: Ttl } {
     }
     byRequest.set(d.requestId, s)
     samples.push(s)
-    const split = usage.cache_creation
-    if (count(split?.ephemeral_1h_input_tokens) > 0) ttl = '1h'
-    else if (count(split?.ephemeral_5m_input_tokens) > 0) ttl = '5m'
+    ttl = writtenTtl(usage.cache_creation) ?? ttl
   }
   return { samples, ...(ttl && { ttl }) }
 }
@@ -509,23 +530,50 @@ export function idleCompactAt(last: Sample | undefined, ttl: Ttl, idle: IdleComp
  * request reads the conversation instead of writing all of it again.
  *
  * What it rests on (Anthropic's prompt-caching documentation, and measured on
- * Claude Code 2.1.346):
+ * Claude Code 2.1.346 and 2.1.351):
  *   - a read refreshes an entry's lifetime at no extra cost, on either TTL,
  *     and the lifetime counts from the start of the request that read it
  *   - a ping is `$.model.complete({ from: {}, maxTokens: 1 })`: the main
- *     thread as it stood when its last turn ended, one short user message
- *     after it, one token out. Between turns that is the last request: the
- *     ping read all 301,502 tokens it had cached, in about 3 s. During a turn
- *     it is still the turn before: a ping in a second turn read 29,367 of the
- *     29,400 the turn's own request had cached, so the next request writes
- *     only what this turn added. Before any turn has ended there is no such
- *     snapshot: a ping in a first turn read the system prompt alone (14,208 of
- *     29,321), and one after a single-request first turn read 16,595 and
- *     wrote another 12,772 of a prompt of its own
- *   - a read costs at most 0.1x the input price (0.05x on Opus 5.5, 0.025x on
- *     Fable 5.2); writing the prefix again costs 1.25x (5m) or 2x (1h). So
- *     the pings for one request stay cheaper than the one rewrite they save
- *     while maxPings × 0.1 < 1.25: up to 12. The default, 6, is half of that
+ *     thread's transcript less a tool call still unanswered, one short user
+ *     message after it, one token out. Between turns that is the whole
+ *     conversation: the ping read all 301,502 tokens the last request had
+ *     cached. During a tool call it is everything up to that call: after 13
+ *     requests in a turn the ping read 33.7k of the 33,681 the last one had
+ *     cached, and the request that followed a 335 s wait on a 5-minute cache
+ *     read 33,668 and wrote 164. On a turn's first request only the turn's
+ *     opening message is left out (29,492 of 29,547 read); on a
+ *     conversation's first request there is nothing before the call, and the
+ *     ping read the system prompt alone (14,261 of 32,323). So a tool call is
+ *     pinged for once a request came before the one that made it
+ *   - a ping that finds no entry pays for the whole prompt again (ModelUsage:
+ *     "the fork paid for the whole prefix"). The lead leaves room for a slow
+ *     ping (they took 2 to 20 s), and the wait for a ping's answer ends when
+ *     the entry lapses (KeepStep `by`), so a call still held back then is
+ *     given up, not sent late. Not measured: how often one is held back, and
+ *     a ping that renewed the entry but answered late counts as failed
+ *   - a read costs a tenth of the input price, and less on some models
+ *     (0.05x on Opus 5.5 and Sonnet 5.5, 0.025x on Fable 5.2: readRate);
+ *     writing the prefix again costs 1.25x (5m) or 2x (1h). The pings for one
+ *     request cost less than the one rewrite they save up to write ÷ read of
+ *     them, and one request gets half of that unless the option names a
+ *     number (autoMaxPings): 6 on a 5-minute cache at a tenth, and on a
+ *     1-hour cache 10, 20 or 40, about 9, 17½ or 34 hours of waiting
+ *   - a flat 6 held a 1-hour cache for six hours and no longer. In one
+ *     subscription account's sessions (0.0.3), eight waits of 56 to 310
+ *     minutes that a background task's notification ended were each followed
+ *     by a request that read the whole prompt (227k to 480k tokens); two
+ *     longer waits stopped at the sixth ping, 350 minutes in, and the request
+ *     after the one that has ended wrote all 252k tokens again
+ *   - a subscription's usage windows do not follow the price list. Measured
+ *     on one account (December 2026, 2.1.352) from $.session.usage()'s
+ *     five-hour window, which moves in whole percents, with nothing else
+ *     drawing on the account: 1% is 13.4M tokens read or 264k written for an
+ *     hour on Opus 5.5 (six and two whole percents), and 3.5M read or 66k
+ *     written on Fable 5.2 (four and three). So a read weighs about 1/51 of
+ *     a 1-hour write on Opus 5.5 (1/45 to 1/58) and 1/53 on Fable 5.2 (1/44
+ *     to 1/65), where the price list says 1/40 and 1/80, and a Fable token
+ *     weighs about four Opus tokens, read or written. On a subscription the
+ *     cap is 20 pings on both: under half a rewrite across those ranges
  *
  * The rules follow magpie's Devin keep-alive (magpie-community/plugins #592,
  * #626, #1727): a ping is timed from the start of the request before it (the
@@ -547,6 +595,42 @@ export type KeepAlive = {
   stopped?: string
 }
 
+// the most pings the option may name for one request
+export const MAX_PINGS = 50
+
+// What a cache read costs against the input price, in thousandths, where it is under the usual tenth
+// (Anthropic's own price list, November 2026). Any other id, a cloud provider's among them, counts the tenth.
+const READ_RATES: [RegExp, number][] = [
+  [/^claude-(fable|mythos)-5-2\b/, 25],
+  [/^claude-(opus|sonnet)-5-5\b/, 50],
+]
+
+/** A cache read's price against the input price, in thousandths. */
+export function readRate(model: string): number {
+  return READ_RATES.find(([id]) => id.test(model.toLowerCase()))?.[1] ?? 100
+}
+
+// The models whose weight in a subscription's usage windows was measured on a 1-hour cache, and the pings that
+// stay under half a rewrite there: a read weighed 1/44 of a write at the least (see the notes above).
+const PLAN_MEASURED = /^claude-(opus-5-5|fable-5-2)\b/
+const PLAN_PINGS = 20
+
+/**
+ * The pings one request gets where the option names no number: as many as
+ * cost half of the rewrite they save, so the pings never cost more than half
+ * a rewrite, whatever the wait turns out to be. Off a subscription that is by
+ * the price list: the lifetime the prompt was written for and the model's
+ * read price. On a subscription's plan usage it is by what the usage windows
+ * were measured to count, and for a model or a lifetime not measured there,
+ * by the usual tenth.
+ */
+export function autoMaxPings(ttl: Ttl, model: string, account: Account = 'other'): number {
+  const write = ttl === '1h' ? 2000 : 1250
+  if (account !== 'subscription') return Math.max(1, Math.min(MAX_PINGS, Math.floor(write / (2 * readRate(model)))))
+  if (ttl === '1h' && PLAN_MEASURED.test(model.toLowerCase())) return PLAN_PINGS
+  return Math.floor(write / 200)
+}
+
 export type KeepPolicy = {
   maxPings: number
   /** below this prompt size a rewrite costs too little to keep warm */
@@ -566,12 +650,13 @@ export function waitsOn(tasks: readonly { type?: string; status?: string }[] | u
 }
 
 /**
- * How long before the entry lapses a ping goes: 30 s of a 5-minute cache, 10
- * minutes of a 1-hour one, and ahead of Claude Code's idle compaction where
- * that is on (whether a ping puts the compaction off is not known).
+ * How long before the entry lapses a ping goes: a minute of a 5-minute cache
+ * (three times the slowest ping measured), 10 minutes of a 1-hour one, and
+ * ahead of Claude Code's idle compaction where that is on (whether a ping puts
+ * the compaction off is not known).
  */
 export function keepaliveLead(ttl: Ttl, idle?: IdleCompact): number {
-  if (ttl === '5m') return 30_000
+  if (ttl === '5m') return 60_000
   const beforeIdle = idle?.on ? ttlMs('1h') * (1 - idle.fraction) + 60_000 : 0
   return Math.max(600_000, beforeIdle)
 }
@@ -600,11 +685,13 @@ export type KeepMoment = {
   off: boolean
 }
 
-export type KeepStep = { act: 'none' } | { act: 'wait'; dueAt: number } | { act: 'ping' } | { act: 'stop'; why: string }
+/** `by`: when the entry lapses; the wait for the ping's answer ends then */
+export type KeepStep = { act: 'none' } | { act: 'wait'; dueAt: number } | { act: 'ping'; by: number } | { act: 'stop'; why: string }
 
 /**
  * What the keep-alive does on this tick: nothing (nothing to keep, or not
- * waiting), wait for `dueAt`, ping now, or stop for this request and why.
+ * waiting), wait for `dueAt`, ping now and be done `by` the entry's expiry, or
+ * stop for this request and why.
  * The cap is read when a ping is due, so the last ping's entry still counts
  * down its whole lifetime.
  */
@@ -619,7 +706,7 @@ export function keepAliveStep(m: KeepMoment, p: KeepPolicy): KeepStep {
   if (m.now >= expiry) return { act: 'stop', why: 'the cache had already lapsed' }
   if (m.now < dueAt) return { act: 'wait', dueAt }
   if ((kept?.n ?? 0) >= p.maxPings) return { act: 'stop', why: `sent ${p.maxPings} pings for one request, the most allowed` }
-  return { act: 'ping' }
+  return { act: 'ping', by: expiry }
 }
 
 // what a ping must read of the last request's cached prompt to have renewed it
@@ -628,9 +715,10 @@ export const PING_READS = 0.9
 /**
  * Whether a ping renewed the entry: it read at least 90% of what the last
  * request had cached (`last.read + last.write`). Less means it read some
- * other prompt (one built before any turn ended, or one whose turn added
- * more than a tenth), or the entry was gone; either way more pings would not
- * help the next request, so they stop.
+ * other prompt (a conversation's first request has nothing before its tool
+ * call; a turn's first leaves out an opening message of more than a tenth),
+ * or the entry was gone (lapsed, or the model changed); either way more pings
+ * would not help the next request, so they stop.
  */
 export function judgePing(read: number, last: Sample): { kept: boolean; stop?: string } {
   const cached = last.read + last.write
